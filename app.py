@@ -1,3 +1,4 @@
+import base64
 from datetime import datetime
 import hashlib
 import io
@@ -6,7 +7,12 @@ from pathlib import Path
 import re
 import streamlit as st
 
-st.set_page_config(page_title="Contratación Pública", layout="wide")
+st.set_page_config(
+    page_title="Contratación Pública | E-PRO",
+    page_icon="📋",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 BASE_DIR = Path(__file__).parent
 NORMATIVA_VIGENTE = BASE_DIR / "data" / "normativa" / "vigente"
@@ -15,6 +21,7 @@ CPC_DIR = BASE_DIR / "data" / "cpc"
 CPC_HIST = CPC_DIR / "historico"
 PLANTILLAS_DIR = BASE_DIR / "data" / "plantillas"
 EXPEDIENTES_DIR = BASE_DIR / "data" / "expedientes"
+BRANDING_DIR = BASE_DIR / "data" / "branding"
 
 for d in (
     NORMATIVA_VIGENTE,
@@ -23,10 +30,13 @@ for d in (
     CPC_HIST,
     PLANTILLAS_DIR,
     EXPEDIENTES_DIR,
+    BRANDING_DIR,
 ):
     d.mkdir(parents=True, exist_ok=True)
 
 CPC_STORE = CPC_DIR / "catalogo_cpc.json"
+LOGO_EPRO_PATH = BRANDING_DIR / "epro_logo.png"
+IMG_INSTITUCIONAL_PATH = BRANDING_DIR / "imagen_institucional.png"
 
 CPC_BASE_EJEMPLO = [
     {"codigo": "452100000", "descripcion": "Obras de construcción de edificios", "tipo": "Obra"},
@@ -146,6 +156,136 @@ PROCESOS_RGLOSNCP = {
         "Soporte de emisión, liquidación y expediente",
     ],
 }
+
+ESTILOS_EPRO = """
+<style>
+    :root {
+        --epro-orange: #E86A17;
+        --epro-orange-dark: #C8530A;
+        --epro-charcoal: #262930;
+        --epro-slate: #5C626E;
+        --epro-surface: #FFFFFF;
+        --epro-bg: #F4F5F7;
+        --epro-border: #E2E6EC;
+    }
+    .stApp {
+        background: linear-gradient(180deg, #F6F7F9 0%, #ECEFF3 100%);
+        color: var(--epro-charcoal);
+    }
+    [data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #1E2128 0%, #2B2F38 100%);
+        border-right: 3px solid var(--epro-orange);
+    }
+    [data-testid="stSidebar"] * {
+        color: #F3F4F6 !important;
+    }
+    [data-testid="stSidebar"] .stTextInput input {
+        background-color: #363B46 !important;
+        color: #FFFFFF !important;
+        border: 1px solid #525866 !important;
+    }
+    .epro-hero {
+        background: linear-gradient(125deg, #1E2128 0%, #2D323C 58%, #E86A17 165%);
+        border-radius: 16px;
+        padding: 20px 26px;
+        color: #FFFFFF;
+        border: 1px solid rgba(255,255,255,0.08);
+        box-shadow: 0 10px 28px rgba(30, 33, 40, 0.14);
+        margin-bottom: 18px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 18px;
+    }
+    .epro-hero-title {
+        font-size: 1.55rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        margin: 0;
+        color: #FFFFFF;
+    }
+    .epro-hero-sub {
+        font-size: 0.92rem;
+        color: #D5D9E2;
+        margin: 4px 0 0 0;
+    }
+    .epro-badge {
+        display: inline-block;
+        background: rgba(232, 106, 23, 0.22);
+        border: 1px solid rgba(255, 162, 92, 0.55);
+        color: #FFD2B3;
+        font-size: 0.76rem;
+        font-weight: 700;
+        padding: 4px 10px;
+        border-radius: 999px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+    }
+    .epro-card {
+        background: var(--epro-surface);
+        border: 1px solid var(--epro-border);
+        border-top: 4px solid var(--epro-orange);
+        border-radius: 12px;
+        padding: 16px 18px;
+        margin-bottom: 14px;
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
+    }
+    .epro-doc-preview {
+        background: #FFFFFF;
+        border: 1px solid #D6DCE5;
+        border-radius: 12px;
+        padding: 26px 30px;
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+        color: #1F2937;
+    }
+    .epro-doc-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 3px solid #E86A17;
+        padding-bottom: 14px;
+        margin-bottom: 18px;
+        gap: 16px;
+    }
+    .epro-doc-header img {
+        max-height: 68px;
+        max-width: 220px;
+        object-fit: contain;
+    }
+    .stButton > button[kind="primary"] {
+        background: linear-gradient(90deg, #E86A17 0%, #C8530A 100%);
+        border: none;
+        color: #FFFFFF;
+        font-weight: 700;
+        border-radius: 8px;
+    }
+    .stButton > button {
+        border-radius: 8px;
+    }
+</style>
+"""
+
+
+def encontrar_logo_epro() -> Path | None:
+    candidatos = [
+        LOGO_EPRO_PATH,
+        BASE_DIR / "epro_logo.png",
+        BASE_DIR / "logo_epro.png",
+        BASE_DIR / "assets" / "epro_logo.png",
+    ]
+    for p in candidatos:
+        if p.exists() and p.is_file():
+            return p
+    return None
+
+
+def imagen_a_data_uri(path: Path | None) -> str:
+    if path is None or not path.exists():
+        return ""
+    ext = path.suffix.lower().lstrip(".")
+    mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext or 'png'}"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
 
 
 def normalizar_tipo_cpc(valor: str) -> str:
@@ -339,6 +479,55 @@ def construir_justificacion_comparativa(
     )
 
 
+def generar_docx_bytes(
+    titulo: str,
+    entidad: str,
+    texto_documento: str,
+    img_inst_path: Path | None,
+    logo_epro_path: Path | None,
+) -> bytes | None:
+    try:
+        from docx import Document  # type: ignore
+        from docx.shared import Inches, Pt, RGBColor  # type: ignore
+    except Exception:
+        return None
+
+    doc = Document()
+    section = doc.sections[0]
+    header = section.header
+    hp = header.paragraphs[0]
+    run_h = hp.add_run(f"{entidad or 'ENTIDAD CONTRATANTE'}  |  {titulo}")
+    run_h.font.size = Pt(9)
+    run_h.font.color.rgb = RGBColor(0x5C, 0x62, 0x6E)
+
+    if img_inst_path and img_inst_path.exists():
+        p_img = doc.add_paragraph()
+        p_img.add_run().add_picture(str(img_inst_path), width=Inches(2.4))
+    elif logo_epro_path and logo_epro_path.exists():
+        p_img = doc.add_paragraph()
+        p_img.add_run().add_picture(str(logo_epro_path), width=Inches(1.6))
+
+    p_title = doc.add_heading(titulo, level=1)
+    for run in p_title.runs:
+        run.font.color.rgb = RGBColor(0xC8, 0x53, 0x0A)
+
+    for linea in texto_documento.splitlines():
+        p = doc.add_paragraph(linea)
+        p.paragraph_format.space_after = Pt(3)
+        for r in p.runs:
+            r.font.size = Pt(10)
+
+    footer = section.footer
+    fp = footer.paragraphs[0]
+    run_f = fp.add_run("Generado con Sistema de Contratación Pública — E-PRO (eproec2023@gmail.com)")
+    run_f.font.size = Pt(8)
+    run_f.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tuple[list[dict], float]:
     catalogo = cargar_catalogo_cpc()
     filtrados = [c for c in catalogo if normalizar_tipo_cpc(c.get("tipo", "Bien")) == tipo_compra]
@@ -417,6 +606,8 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
     return items_resultado, subtotal_total
 
 
+st.markdown(ESTILOS_EPRO, unsafe_allow_html=True)
+
 st.session_state.setdefault("cp_entidad", "")
 st.session_state.setdefault("cp_docs_generados", {})
 st.session_state.setdefault("cp_tipo_compra", "Bien")
@@ -427,14 +618,54 @@ st.session_state.setdefault("cp_cpc_items", [])
 st.session_state.setdefault("cp_texto_doc_anterior", "")
 st.session_state.setdefault("cp_nombre_doc_anterior", "")
 
+logo_epro = encontrar_logo_epro()
+img_inst_activa = IMG_INSTITUCIONAL_PATH if IMG_INSTITUCIONAL_PATH.exists() else None
+
 with st.sidebar:
-    st.title("Contratación Pública")
+    if logo_epro:
+        st.image(str(logo_epro), use_container_width=True)
+    else:
+        st.markdown(
+            """
+            <div style="background:#14161B;border:1px solid #E86A17;border-radius:10px;padding:12px;text-align:center;margin-bottom:10px;">
+                <span style="font-size:1.5rem;font-weight:900;letter-spacing:2px;color:#FFFFFF;">E-PRO</span>
+                <span style="font-size:1.3rem;font-weight:800;color:#E86A17;"> ||</span>
+                <div style="font-size:0.72rem;color:#C4C9D4;">Contratación Pública · Ecuador</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     st.session_state["cp_entidad"] = st.text_input(
         "Entidad contratante",
         value=st.session_state["cp_entidad"],
         placeholder="Nombre del cliente / entidad",
         key="cp_entidad_input",
     )
+
+    with st.expander("Branding e Imagen Institucional (opcional)"):
+        up_logo = st.file_uploader("Logo E-PRO (PNG/JPG)", type=["png", "jpg", "jpeg"], key="cp_up_logo_epro")
+        if up_logo:
+            LOGO_EPRO_PATH.write_bytes(bytes(up_logo.getbuffer()))
+            st.success("Logo E-PRO guardado.")
+            st.rerun()
+
+        up_img_inst = st.file_uploader(
+            "Imagen institucional / membrete para documentos",
+            type=["png", "jpg", "jpeg"],
+            key="cp_up_img_inst",
+        )
+        if up_img_inst:
+            IMG_INSTITUCIONAL_PATH.write_bytes(bytes(up_img_inst.getbuffer()))
+            st.success("Imagen institucional acoplada.")
+            st.rerun()
+
+        if img_inst_activa:
+            st.image(str(img_inst_activa), caption="Membrete activo", use_container_width=True)
+            if st.button("Quitar imagen institucional", key="cp_rm_img_inst"):
+                img_inst_activa.unlink(missing_ok=True)
+                st.rerun()
+
     vista = st.radio(
         "Flujo",
         [
@@ -446,10 +677,28 @@ with st.sidebar:
         key="cp_vista",
     )
 
+logo_uri = imagen_a_data_uri(logo_epro)
+img_inst_uri = imagen_a_data_uri(img_inst_activa)
+
+st.markdown(
+    f"""
+    <div class="epro-hero">
+        <div>
+            <span class="epro-badge">Art. 17 RGLOSNCP · Marca Blanca</span>
+            <h1 class="epro-hero-title">Sistema de Contratación Pública</h1>
+            <p class="epro-hero-sub">Entidad: <strong>{st.session_state.get("cp_entidad") or "Por definir"}</strong> · Gestión normativa, CPC, comparativa y expedientes</p>
+        </div>
+        {f'<img src="{logo_uri}" style="max-height:58px;border-radius:8px;background:#FFFFFF;padding:4px 8px;" />' if logo_uri else '<div style="font-weight:800;font-size:1.2rem;color:#FFA25C;">E-PRO</div>'}
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
 normas_activas = [p for p in sorted(NORMATIVA_VIGENTE.glob("*")) if p.name != ".gitkeep"]
 
 if vista == "0. Repositorio Legal Vigente":
-    st.header("Repositorio Legal Vigente (Previo obligatorio)")
+    st.markdown('<div class="epro-card">', unsafe_allow_html=True)
+    st.subheader("Repositorio Legal Vigente (Previo obligatorio)")
     st.caption(
         "Carga o reemplaza normativa vigente; al subir un archivo con el mismo nombre, la versión anterior se archiva en histórico."
     )
@@ -472,14 +721,16 @@ if vista == "0. Repositorio Legal Vigente":
         st.rerun()
 
     if normas_activas:
-        st.subheader("Normativa activa")
+        st.markdown("**Normativa activa**")
         for p in normas_activas:
             st.write(f"- `{p.name}`")
     else:
         st.warning("Aún no hay normativa cargada. Súbela aquí antes de generar documentos oficiales.")
+    st.markdown("</div>", unsafe_allow_html=True)
 
 elif vista == "0.5 Catálogo CPC SERCOP":
-    st.header("Catálogo CPC SERCOP")
+    st.markdown('<div class="epro-card">', unsafe_allow_html=True)
+    st.subheader("Catálogo CPC SERCOP")
     st.caption(
         "Carga o reemplaza el listado oficial de códigos CPC (CSV, XLSX, TXT, JSON o PDF). "
         "Formato recomendado: codigo,descripcion,tipo (Bien / Servicio / Obra / Consultoría)."
@@ -520,7 +771,7 @@ elif vista == "0.5 Catálogo CPC SERCOP":
             st.rerun()
 
     catalogo_actual = cargar_catalogo_cpc()
-    st.subheader(f"Códigos CPC disponibles ({len(catalogo_actual)})")
+    st.markdown(f"**Códigos CPC disponibles ({len(catalogo_actual)})**")
     filtro_txt = st.text_input("Filtrar vista previa CPC", placeholder="Buscar código o palabra...", key="cp_filtro_cpc_prev")
     if filtro_txt.strip():
         q = filtro_txt.strip().lower()
@@ -530,11 +781,13 @@ elif vista == "0.5 Catálogo CPC SERCOP":
     else:
         vista_cpc = catalogo_actual
     st.dataframe(vista_cpc, use_container_width=True, hide_index=True)
+    st.markdown("</div>", unsafe_allow_html=True)
 
 elif vista == "1. Proyecto y Actores":
     if not normas_activas:
         st.warning("Recomendación: carga primero la normativa vigente en '0. Repositorio Legal Vigente'.")
-    st.header("Ficha del Proyecto y Actores")
+    st.markdown('<div class="epro-card">', unsafe_allow_html=True)
+    st.subheader("Ficha del Proyecto y Actores")
     st.text_area("Objeto de contratación", key="cp_objeto", height=90)
 
     c1, c2, c3 = st.columns(3)
@@ -560,7 +813,7 @@ elif vista == "1. Proyecto y Actores":
                 key="cp_vigencia_detalle",
             )
 
-    st.subheader("Antecedentes y contratación anterior (para justificación comparativa)")
+    st.markdown("**Antecedentes y contratación anterior (para justificación comparativa)**")
     st.text_area(
         "Antecedente corto de la contratación",
         key="cp_antecedente_corto",
@@ -590,14 +843,14 @@ elif vista == "1. Proyecto y Actores":
         with st.expander("Vista previa del texto extraído de la contratación anterior"):
             st.text(st.session_state["cp_texto_doc_anterior"][:2500])
 
-    st.subheader("Mejor valor por dinero")
+    st.markdown("**Mejor valor por dinero**")
     v1, v2 = st.columns(2)
     with v1:
         st.checkbox("Solo precio más bajo / menor costo", key="cp_valor_precio")
     with v2:
         st.checkbox("Análisis de otros atributos de mejor valor por dinero", key="cp_valor_atributos")
 
-    st.subheader("Actores del expediente")
+    st.markdown("**Actores del expediente**")
     a1, a2 = st.columns(2)
     with a1:
         st.text_input("Unidad Requirente", key="cp_u_req")
@@ -606,9 +859,11 @@ elif vista == "1. Proyecto y Actores":
     with a2:
         st.text_input("Administrador de Contrato u Orden sugerido", key="cp_admin_contrato")
         st.text_input("Máxima Autoridad / Delegado", key="cp_max_aut")
+    st.markdown("</div>", unsafe_allow_html=True)
 
 else:
-    st.header("Módulos por Proceso — Art. 17 RGLOSNCP")
+    st.markdown('<div class="epro-card">', unsafe_allow_html=True)
+    st.subheader("Módulos por Proceso — Art. 17 RGLOSNCP")
     proceso = st.selectbox(
         "Selecciona el proceso de contratación",
         list(PROCESOS_RGLOSNCP.keys()),
@@ -616,7 +871,7 @@ else:
     )
     slug = hashlib.md5(proceso.encode()).hexdigest()[:8]
 
-    st.subheader("Configuración inicial del proceso (Tipo de compra, CPC, cantidades y antecedentes)")
+    st.markdown("**Configuración inicial del proceso (Tipo de compra, CPC, cantidades y antecedentes)**")
     p1, p2 = st.columns(2)
     with p1:
         tipo_proc = st.selectbox(
@@ -681,7 +936,7 @@ else:
         key=f"cp_obj_doc_{slug}",
     )
 
-    st.subheader("Botonera ordenada de documentos")
+    st.markdown("**Botonera ordenada de documentos**")
     botones = PROCESOS_RGLOSNCP[proceso]
     cols = st.columns(2)
     doc_activo_key = f"{proceso}::{botones[0]}"
@@ -764,10 +1019,58 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
 
     texto_doc = st.session_state["cp_docs_generados"].get(st.session_state["cp_doc_sel"], "")
     if texto_doc:
-        editado = st.text_area("Borrador editable", value=texto_doc, height=380, key=f"area_{slug}")
-        st.download_button(
-            "Descargar documento (.txt)",
-            data=editado.encode("utf-8"),
-            file_name=f"{sel_doc[:40].replace(' ', '_')}.txt",
-            mime="text/plain",
+        editado = st.text_area("Borrador editable", value=texto_doc, height=340, key=f"area_{slug}")
+
+        cuerpo_html = "<br>".join(
+            re.sub(r"&", "&amp;", ln).replace("<", "&lt;").replace(">", "&gt;")
+            for ln in editado.splitlines()
         )
+        membrete_html = (
+            f'<img src="{img_inst_uri}" alt="Imagen institucional" />'
+            if img_inst_uri
+            else (f'<img src="{logo_uri}" alt="Logo E-PRO" />' if logo_uri else "<strong>E-PRO</strong>")
+        )
+        st.markdown(
+            f"""
+            <div class="epro-doc-preview">
+                <div class="epro-doc-header">
+                    <div>{membrete_html}</div>
+                    <div style="text-align:right;font-size:0.84rem;color:#5C626E;">
+                        <strong>{st.session_state.get("cp_entidad") or "Entidad Contratante"}</strong><br>
+                        <span>{sel_doc}</span>
+                    </div>
+                </div>
+                <div style="font-size:0.94rem;line-height:1.55;">{cuerpo_html}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        d1, d2 = st.columns(2)
+        with d1:
+            st.download_button(
+                "Descargar documento (.txt)",
+                data=editado.encode("utf-8"),
+                file_name=f"{sel_doc[:40].replace(' ', '_')}.txt",
+                mime="text/plain",
+                use_container_width=True,
+            )
+        with d2:
+            docx_bytes = generar_docx_bytes(
+                titulo=sel_doc,
+                entidad=st.session_state.get("cp_entidad", ""),
+                texto_documento=editado,
+                img_inst_path=img_inst_activa,
+                logo_epro_path=logo_epro,
+            )
+            if docx_bytes:
+                st.download_button(
+                    "Descargar con imagen acoplada (.docx)",
+                    data=docx_bytes,
+                    file_name=f"{sel_doc[:40].replace(' ', '_')}.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                )
+            else:
+                st.caption("Instala `python-docx` en `requirements.txt` para exportar `.docx` con imagen incrustada.")
+    st.markdown("</div>", unsafe_allow_html=True)
