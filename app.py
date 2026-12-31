@@ -40,11 +40,11 @@ LOGO_EPRO_PATH = BRANDING_DIR / "epro_logo.png"
 IMG_INSTITUCIONAL_PATH = BRANDING_DIR / "imagen_institucional.png"
 
 CPC_BASE_EJEMPLO = [
-    {"codigo": "452100000", "descripcion": "Obras de construcción de edificios", "tipo": "Obra"},
-    {"codigo": "482110011", "descripcion": "Equipos de cómputo y estaciones de trabajo", "tipo": "Bien"},
-    {"codigo": "482200012", "descripcion": "Suministros de oficina y papelería", "tipo": "Bien"},
-    {"codigo": "621110011", "descripcion": "Servicios de limpieza y mantenimiento de instalaciones", "tipo": "Servicio"},
-    {"codigo": "831110011", "descripcion": "Servicios de consultoría administrativa y financiera", "tipo": "Consultoría"},
+    {"codigo": "452100000", "descripcion": "Obras de construcción de edificios"},
+    {"codigo": "482110011", "descripcion": "Equipos de cómputo y estaciones de trabajo"},
+    {"codigo": "482200012", "descripcion": "Suministros de oficina y papelería"},
+    {"codigo": "621110011", "descripcion": "Servicios de limpieza y mantenimiento de instalaciones"},
+    {"codigo": "831110011", "descripcion": "Servicios de consultoría administrativa y financiera"},
 ]
 
 PROCESOS_RGLOSNCP = {
@@ -289,24 +289,20 @@ def imagen_a_data_uri(path: Path | None) -> str:
     return f"data:{mime};base64,{b64}"
 
 
-def normalizar_tipo_cpc(valor: str) -> str:
-    txt = (valor or "").strip().lower()
-    if "obra" in txt:
-        return "Obra"
-    if "consult" in txt:
-        return "Consultoría"
-    if "serv" in txt:
-        return "Servicio"
-    return "Bien"
-
-
 def cargar_catalogo_cpc() -> list[dict]:
     if not CPC_STORE.exists():
         CPC_STORE.write_text(json.dumps(CPC_BASE_EJEMPLO, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         data = json.loads(CPC_STORE.read_text(encoding="utf-8"))
         if isinstance(data, list) and data:
-            return data
+            return [
+                {
+                    "codigo": str(c.get("codigo", "")).strip(),
+                    "descripcion": str(c.get("descripcion", "Sin descripción")).strip(),
+                }
+                for c in data
+                if str(c.get("codigo", "")).strip()
+            ]
     except Exception:
         pass
     return list(CPC_BASE_EJEMPLO)
@@ -318,7 +314,15 @@ def guardar_catalogo_cpc(registros: list[dict]) -> None:
         (CPC_HIST / f"catalogo_cpc_{ts}.json").write_text(
             CPC_STORE.read_text(encoding="utf-8"), encoding="utf-8"
         )
-    CPC_STORE.write_text(json.dumps(registros, ensure_ascii=False, indent=2), encoding="utf-8")
+    limpios = [
+        {
+            "codigo": str(r.get("codigo", "")).strip(),
+            "descripcion": str(r.get("descripcion", "Sin descripción")).strip(),
+        }
+        for r in registros
+        if str(r.get("codigo", "")).strip()
+    ]
+    CPC_STORE.write_text(json.dumps(limpios, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def extraer_texto_archivo(uploaded_file) -> str:
@@ -360,53 +364,74 @@ def extraer_texto_archivo(uploaded_file) -> str:
     return ""
 
 
-def parsear_cpc_desde_archivo(uploaded_file, tipo_por_defecto: str = "Bien") -> list[dict]:
+def parsear_cpc_desde_archivo(uploaded_file) -> list[dict]:
+    """Carga únicamente código CPC y descripción (sin detectar ni asignar tipo)."""
     nombre = uploaded_file.name.lower()
     raw = bytes(uploaded_file.getbuffer())
     encontrados: list[dict] = []
 
-    if nombre.endswith((".xlsx", ".xls")):
+    if nombre.endswith(".xlsx"):
         try:
             import openpyxl  # type: ignore
+        except Exception as e:
+            st.session_state["cp_cpc_last_error"] = f"Falta openpyxl en requirements.txt: {e}"
+            return []
 
-            wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True)
-            ws = wb.active
-            for i, row in enumerate(ws.iter_rows(values_only=True)):
-                vals = [str(c).strip() if c is not None else "" for c in row]
-                if not any(vals):
-                    continue
-                if i == 0 and any("cpc" in v.lower() or "código" in v.lower() for v in vals):
-                    continue
-                cod = re.sub(r"\D", "", vals[0])
-                desc = vals[1] if len(vals) > 1 and vals[1] else "Sin descripción"
-                tipo = normalizar_tipo_cpc(vals[2]) if len(vals) > 2 and vals[2] else tipo_por_defecto
-                if len(cod) >= 5:
-                    encontrados.append({"codigo": cod, "descripcion": desc, "tipo": tipo})
-            return encontrados
-        except Exception:
-            pass
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
+            for ws in wb.worksheets:
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(c).strip() if c is not None else "" for c in row]
+                    if not any(vals):
+                        continue
+                    cod_idx = None
+                    codigo = ""
+                    for idx, val in enumerate(vals):
+                        compacto = re.sub(r"[.\s-]", "", val)
+                        if re.fullmatch(r"\d{5,12}", compacto):
+                            cod_idx = idx
+                            codigo = compacto
+                            break
+                    if cod_idx is None:
+                        continue
+                    desc = ""
+                    for idx, val in enumerate(vals):
+                        if idx != cod_idx and len(val) >= 2 and not re.fullmatch(r"[\d.,\s-]+", val):
+                            desc = val
+                            break
+                    encontrados.append({"codigo": codigo, "descripcion": desc or "Sin descripción"})
+            wb.close()
+            st.session_state["cp_cpc_last_error"] = ""
+        except Exception as e:
+            st.session_state["cp_cpc_last_error"] = f"Error leyendo XLSX: {e}"
+            return []
 
-    texto = extraer_texto_archivo(uploaded_file)
-    for linea in texto.splitlines():
-        limpia = linea.strip()
-        if not limpia:
-            continue
-        if limpia.lower().startswith(("codigo,", "código,", "cpc,", "codigo;", "cpc;")):
-            continue
-        sep = ";" if ";" in limpia else ("\t" if "\t" in limpia else ",")
-        partes = [p.strip().strip('"') for p in limpia.split(sep)] if sep in limpia else [limpia]
-        cod_match = re.search(r"\b\d{5,12}\b", partes[0] if partes else limpia)
-        if not cod_match:
-            cod_match = re.search(r"\b\d{7,12}\b", limpia)
-        if cod_match:
-            codigo = cod_match.group(0)
-            if len(partes) >= 2:
-                desc = partes[1] or "Sin descripción"
-                tipo = normalizar_tipo_cpc(partes[2]) if len(partes) >= 3 else tipo_por_defecto
-            else:
-                desc = limpia.replace(codigo, "").strip(" -–—|:/") or "Sin descripción"
-                tipo = tipo_por_defecto
-            encontrados.append({"codigo": codigo, "descripcion": desc, "tipo": tipo})
+    elif nombre.endswith(".xls"):
+        st.session_state["cp_cpc_last_error"] = (
+            "El formato .xls antiguo no es compatible con openpyxl; guárdalo como .xlsx o .csv."
+        )
+        return []
+
+    else:
+        texto = extraer_texto_archivo(uploaded_file)
+        for linea in texto.splitlines():
+            limpia = linea.strip()
+            if not limpia or limpia.lower().startswith(("codigo,", "código,", "cpc,", "codigo;", "cpc;")):
+                continue
+            sep = ";" if ";" in limpia else ("\t" if "\t" in limpia else ",")
+            partes = [p.strip().strip('"') for p in limpia.split(sep)] if sep in limpia else [limpia]
+            compacto0 = re.sub(r"[.\s-]", "", partes[0] if partes else "")
+            cod_match = re.search(r"\b\d{5,12}\b", compacto0) or re.search(
+                r"\b\d{7,12}\b", re.sub(r"[.\s-]", "", limpia)
+            )
+            if cod_match:
+                codigo = cod_match.group(0)
+                if len(partes) >= 2:
+                    desc = partes[1] or "Sin descripción"
+                else:
+                    desc = limpia.replace(codigo, "").strip(" -–—|:/") or "Sin descripción"
+                encontrados.append({"codigo": codigo, "descripcion": desc})
+        st.session_state["cp_cpc_last_error"] = ""
 
     dedup: dict[str, dict] = {}
     for item in encontrados:
@@ -598,19 +623,13 @@ def restaurar_respaldo_zip(uploaded_zip) -> tuple[bool, str]:
 
 def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tuple[list[dict], float]:
     catalogo = cargar_catalogo_cpc()
-    filtrados = [c for c in catalogo if normalizar_tipo_cpc(c.get("tipo", "Bien")) == tipo_compra]
-    disponibles = filtrados if filtrados else catalogo
-
-    if not filtrados and catalogo:
-        st.caption(f"No hay CPC etiquetados específicamente como '{tipo_compra}'; se muestra el catálogo general cargado.")
-
-    etiquetas = {f"{c['codigo']} — {c['descripcion']}": c for c in disponibles}
+    etiquetas = {f"{c['codigo']} — {c['descripcion']}": c for c in catalogo}
     seleccion_key = f"{prefijo_key}_cpc_sel"
     prev_sel = st.session_state.get("cp_cpc_seleccion", [])
     valid_defaults = [k for k in prev_sel if k in etiquetas]
 
     seleccion = st.multiselect(
-        f"Códigos CPC SERCOP (búsqueda por código o descripción — Tipo: {tipo_compra})",
+        f"Códigos CPC SERCOP (búsqueda por código o descripción · Tipo elegido: {tipo_compra})",
         options=list(etiquetas.keys()),
         default=valid_defaults,
         key=selection_key,
@@ -658,7 +677,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
                 {
                     "codigo": cod,
                     "descripcion": info["descripcion"],
-                    "tipo": info.get("tipo", tipo_compra),
+                    "tipo": tipo_compra,
                     "cantidad": cant,
                     "precio_unitario": p_unit,
                     "subtotal": sub,
@@ -685,6 +704,7 @@ st.session_state.setdefault("cp_cpc_precios", {})
 st.session_state.setdefault("cp_cpc_items", [])
 st.session_state.setdefault("cp_texto_doc_anterior", "")
 st.session_state.setdefault("cp_nombre_doc_anterior", "")
+st.session_state.setdefault("cp_cpc_last_error", "")
 
 logo_epro = encontrar_logo_epro()
 img_inst_activa = IMG_INSTITUCIONAL_PATH if IMG_INSTITUCIONAL_PATH.exists() else None
@@ -802,7 +822,7 @@ elif vista == "0.5 Catálogo CPC SERCOP":
     st.subheader("Catálogo CPC SERCOP")
     st.caption(
         "Carga o reemplaza el listado oficial de códigos CPC (CSV, XLSX, TXT, JSON o PDF). "
-        "Formato recomendado: codigo,descripcion,tipo (Bien / Servicio / Obra / Consultoría)."
+        "Solo se almacenan código y descripción; el tipo de contratación se elige en los módulos siguientes."
     )
 
     c1, c2 = st.columns([2, 1])
@@ -818,16 +838,13 @@ elif vista == "0.5 Catálogo CPC SERCOP":
             ["Combinar y actualizar", "Reemplazar catálogo completo"],
             key="cp_modo_cpc",
         )
-        tipo_def_cpc = st.selectbox(
-            "Tipo por defecto (si el archivo no trae columna tipo)",
-            ["Bien", "Servicio", "Obra", "Consultoría"],
-            key="cp_tipo_def_cpc",
-        )
 
     if archivo_cpc and st.button("Procesar catálogo CPC", type="primary", key="cp_btn_proc_cpc"):
-        nuevos = parsear_cpc_desde_archivo(archivo_cpc, tipo_por_defecto=tipo_def_cpc)
+        nuevos = parsear_cpc_desde_archivo(archivo_cpc)
         if not nuevos:
             st.error("No se detectaron códigos CPC válidos en el archivo.")
+            if st.session_state.get("cp_cpc_last_error"):
+                st.caption(st.session_state["cp_cpc_last_error"])
         else:
             if modo_cpc == "Reemplazar catálogo completo":
                 guardar_catalogo_cpc(nuevos)
