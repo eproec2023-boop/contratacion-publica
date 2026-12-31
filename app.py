@@ -22,6 +22,8 @@ NORMATIVA_HIST = BASE_DIR / "data" / "normativa" / "historico"
 CPC_DIR = BASE_DIR / "data" / "cpc"
 CPC_HIST = CPC_DIR / "historico"
 PLANTILLAS_DIR = BASE_DIR / "data" / "plantillas"
+MODELOS_DOC_DIR = BASE_DIR / "data" / "modelos_documentos"
+PROYECTOS_DIR = BASE_DIR / "data" / "proyectos"
 EXPEDIENTES_DIR = BASE_DIR / "data" / "expedientes"
 BRANDING_DIR = BASE_DIR / "data" / "branding"
 
@@ -31,14 +33,30 @@ for d in (
     CPC_DIR,
     CPC_HIST,
     PLANTILLAS_DIR,
+    MODELOS_DOC_DIR,
+    PROYECTOS_DIR,
     EXPEDIENTES_DIR,
     BRANDING_DIR,
 ):
     d.mkdir(parents=True, exist_ok=True)
 
 CPC_STORE = CPC_DIR / "catalogo_cpc.json"
+MODELOS_META_STORE = MODELOS_DOC_DIR / "modelos_meta.json"
 LOGO_EPRO_PATH = BRANDING_DIR / "epro_logo.png"
 IMG_INSTITUCIONAL_PATH = BRANDING_DIR / "imagen_institucional.png"
+
+TIPOS_MODELO_DOCUMENTO = [
+    "Informe de necesidad",
+    "Términos de referencia / Especificaciones técnicas",
+    "Certificación de verificación de CATE",
+    "Proyecto de Orden de compra correspondencia (Excel)",
+    "Estudio de mercado",
+    "Solicitud de certificación PAP",
+    "Solicitud de certificación presupuestaria",
+    "Orden de Compra y/o Contrato",
+    "Designación de administrador de Orden de Compra y/o Contrato",
+    "Entrega de expediente de contratación",
+]
 
 CPC_BASE_EJEMPLO = [
     {"codigo": "452100000", "descripcion": "Obras de construcción de edificios"},
@@ -290,6 +308,18 @@ def imagen_a_data_uri(path: Path | None) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+def _sanear_para_json(valor):
+    if valor is None or isinstance(valor, (bool, int, float, str)):
+        return valor
+    if isinstance(valor, dict):
+        return {str(k): _sanear_para_json(v) for k, v in valor.items()}
+    if isinstance(valor, (list, tuple, set)):
+        return [_sanear_para_json(v) for v in valor]
+    if hasattr(valor, "name") and hasattr(valor, "getvalue"):
+        return f"[UploadedFile:{getattr(valor, 'name', 'archivo')}]"
+    return str(valor)
+
+
 def cargar_catalogo_cpc() -> list[dict]:
     if not CPC_STORE.exists():
         CPC_STORE.write_text(json.dumps(CPC_BASE_EJEMPLO, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -326,6 +356,20 @@ def guardar_catalogo_cpc(registros: list[dict]) -> None:
     CPC_STORE.write_text(json.dumps(limpios, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def cargar_modelos_meta() -> dict:
+    if not MODELOS_META_STORE.exists():
+        return {}
+    try:
+        data = json.loads(MODELOS_META_STORE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def guardar_modelos_meta(meta: dict) -> None:
+    MODELOS_META_STORE.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def extraer_texto_archivo(uploaded_file) -> str:
     if uploaded_file is None:
         return ""
@@ -339,6 +383,23 @@ def extraer_texto_archivo(uploaded_file) -> str:
             except UnicodeDecodeError:
                 continue
         return raw.decode("utf-8", errors="ignore")
+
+    if nombre.endswith(".xlsx"):
+        try:
+            import openpyxl  # type: ignore
+
+            wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
+            lineas = []
+            for ws in wb.worksheets:
+                lineas.append(f"[Hoja: {ws.title}]")
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(c).strip() for c in row if c is not None and str(c).strip()]
+                    if vals:
+                        lineas.append(" | ".join(vals))
+            wb.close()
+            return "\n".join(lineas)
+        except Exception as e:
+            return f"[No se pudo leer XLSX automáticamente: {e}]"
 
     if nombre.endswith(".docx"):
         try:
@@ -363,6 +424,198 @@ def extraer_texto_archivo(uploaded_file) -> str:
             return f"[No se pudo leer PDF automáticamente: {e}]"
 
     return ""
+
+
+def mapear_tipo_documento_a_modelo(sel_doc: str, tipo_compra: str) -> str:
+    low = sel_doc.lower()
+    if "necesidad" in low:
+        return "Informe de necesidad"
+    if "tdr" in low or "especificaciones" in low or "pliegos" in low:
+        return "Términos de referencia / Especificaciones técnicas"
+    if "cate" in low or "catálogo electrónico" in low or "catalogo electronico" in low:
+        return "Certificación de verificación de CATE"
+    if "orden de compra" in low and "correspondencia" in low:
+        return "Proyecto de Orden de compra correspondencia (Excel)"
+    if "estudio de mercado" in low or "proformas" in low:
+        return "Estudio de mercado"
+    if "pap" in low:
+        return "Solicitud de certificación PAP"
+    if "presupuestaria" in low or "presupuesto" in low:
+        return "Solicitud de certificación presupuestaria"
+    if "designación" in low or "designacion" in low or "administrador" in low:
+        return "Designación de administrador de Orden de Compra y/o Contrato"
+    if "entrega de expediente" in low:
+        return "Entrega de expediente de contratación"
+    if "orden de compra" in low or "contrato" in low:
+        return "Orden de Compra y/o Contrato"
+    if tipo_compra == "Consultoría":
+        return "Términos de referencia / Especificaciones técnicas"
+    return "Informe de necesidad"
+
+
+def extraer_fundamento_normativo_relevante(tipo_modelo: str, max_lineas: int = 12) -> str:
+    palabras_clave = {
+        "Informe de necesidad": ("necesidad", "art. 17", "planificación", "planificacion", "rglosncp"),
+        "Términos de referencia / Especificaciones técnicas": ("especificaciones", "términos de referencia", "terminos de referencia", "vigencia tecnológica", "mejor valor"),
+        "Certificación de verificación de CATE": ("catálogo", "catalogo", "cate", "soce"),
+        "Proyecto de Orden de compra correspondencia (Excel)": ("orden de compra", "catálogo", "plazo", "entrega"),
+        "Estudio de mercado": ("estudio de mercado", "proforma", "presupuesto referencial", "ínfima", "infima"),
+        "Solicitud de certificación PAP": ("pap", "plan anual", "planificación", "planificacion"),
+        "Solicitud de certificación presupuestaria": ("presupuest", "plurianual", "certificación", "coa", "finanzas"),
+        "Orden de Compra y/o Contrato": ("contrato", "orden de compra", "cláusula", "clausula", "garantía"),
+        "Designación de administrador de Orden de Compra y/o Contrato": ("administrador", "designación", "designacion", "responsabilidad"),
+        "Entrega de expediente de contratación": ("expediente", "archivo", "custodia", "contraloría", "contraloria"),
+    }.get(tipo_modelo, ("losncp", "rglosncp"))
+
+    hallazgos: list[str] = []
+    for p in sorted(NORMATIVA_VIGENTE.glob("*")):
+        if p.name == ".gitkeep":
+            continue
+        class FakeUpload:
+            def __init__(self, path: Path):
+                self.name = path.name
+                self._raw = path.read_bytes()
+
+            def getbuffer(self):
+                return self._raw
+
+        txt = extraer_texto_archivo(FakeUpload(p))
+        for ln in txt.splitlines():
+            limpia = ln.strip()
+            if len(limpia) < 25:
+                continue
+            low = limpia.lower()
+            if any(k in low for k in palabras_clave):
+                hallazgos.append(f"[{p.name}] {limpia[:240]}")
+                if len(hallazgos) >= max_lineas:
+                    break
+        if len(hallazgos) >= max_lineas:
+            break
+
+    if not hallazgos:
+        activas = [p.name for p in sorted(NORMATIVA_VIGENTE.glob("*")) if p.name != ".gitkeep"]
+        if activas:
+            return "Normativa cargada de referencia: " + ", ".join(activas[:6])
+        return "Sin normativa cargada en el Repositorio Legal Vigente."
+    return "\n".join(hallazgos)
+
+
+def listar_proyectos() -> list[str]:
+    archivos = sorted(PROYECTOS_DIR.glob("*.json"))
+    return [p.stem for p in archivos]
+
+
+def guardar_proyecto_actual(nombre_proyecto: str) -> tuple[bool, str]:
+    limpio = re.sub(r"[^A-Za-z0-9 _-]+", "", (nombre_proyecto or "").strip()).strip()
+    if not limpio:
+        return False, "Ingresa un nombre válido para el proyecto."
+    slug = re.sub(r"\s+", "_", limpio)[:60]
+    estado_cp = {
+        str(k): _sanear_para_json(v)
+        for k, v in st.session_state.items()
+        if str(k).startswith("cp_")
+    }
+    payload = {
+        "nombre_proyecto": limpio,
+        "actualizado_en": datetime.now().isoformat(timespec="seconds"),
+        "estado_cp": estado_cp,
+    }
+    (PROYECTOS_DIR / f"{slug}.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8"
+    )
+    st.session_state["cp_proyecto_actual"] = limpio
+    return True, f"Proyecto '{limpio}' guardado."
+
+
+def cargar_proyecto(nombre_stem: str) -> tuple[bool, str]:
+    ruta = PROYECTOS_DIR / f"{nombre_stem}.json"
+    if not ruta.exists():
+        return False, "No se encontró el proyecto seleccionado."
+    payload = json.loads(ruta.read_text(encoding="utf-8"))
+    estado_cp = payload.get("estado_cp", {})
+    if isinstance(estado_cp, dict):
+        for k, v in estado_cp.items():
+            if str(k).startswith("cp_"):
+                st.session_state[k] = v
+    st.session_state["cp_proyecto_actual"] = payload.get("nombre_proyecto", nombre_stem)
+    return True, f"Proyecto '{st.session_state['cp_proyecto_actual']}' cargado."
+
+
+def crear_nuevo_proyecto(nombre_proyecto: str) -> tuple[bool, str]:
+    limpio = re.sub(r"[^A-Za-z0-9 _-]+", "", (nombre_proyecto or "").strip()).strip()
+    if not limpio:
+        return False, "Escribe un nombre para el nuevo proyecto."
+    entidad_actual = st.session_state.get("cp_entidad", "")
+    ambito_actual = st.session_state.get("cp_ambito", "Planta Central")
+
+    for k in list(st.session_state.keys()):
+        if str(k).startswith("cp_") and k not in ("cp_vista", "cp_cpc_last_error"):
+            del st.session_state[k]
+
+    st.session_state["cp_proyecto_actual"] = limpio
+    st.session_state["cp_entidad"] = entidad_actual
+    st.session_state["cp_ambito"] = ambito_actual
+    st.session_state["cp_tipo_compra"] = "Bien"
+    st.session_state["cp_tipo_recursos"] = "Solo recursos presentes"
+    st.session_state["cp_docs_generados"] = {}
+    st.session_state["cp_cpc_seleccion"] = []
+    st.session_state["cp_cpc_cantidades"] = {}
+    st.session_state["cp_cpc_precios"] = {}
+    st.session_state["cp_cpc_items"] = []
+    st.session_state["cp_presupuesto_referencial"] = 0.0
+    st.session_state["cp_origen_presupuesto"] = "Pendiente de Estudio de Mercado / Simulación"
+    guardar_proyecto_actual(limpio)
+    return True, f"Nuevo proyecto '{limpio}' creado."
+
+
+def generar_excel_orden_compra_correspondencia(
+    entidad: str,
+    objeto: str,
+    tipo_recursos: str,
+    items_cpc: list[dict],
+    monto_ref: float,
+) -> tuple[bytes, str]:
+    filas = [
+        ["ENTIDAD CONTRATANTE", entidad or "Por definir"],
+        ["OBJETO", objeto or "Por definir"],
+        ["RÉGIMEN DE RECURSOS", tipo_recursos],
+        ["FECHA", datetime.now().strftime("%Y-%m-%d")],
+        [],
+        ["CODIGO_CPC", "DESCRIPCION_CPC", "CANTIDAD", "ESTIMACION_PREVIA_USD", "SUBTOTAL_PREVIO_USD"],
+    ]
+    if items_cpc:
+        for x in items_cpc:
+            filas.append(
+                [
+                    x.get("codigo", ""),
+                    x.get("descripcion", ""),
+                    x.get("cantidad", 0),
+                    x.get("precio_unitario", 0),
+                    x.get("subtotal", 0),
+                ]
+            )
+    else:
+        filas.append(["", "Sin CPC seleccionados", 0, 0, 0])
+    filas.append([])
+    filas.append(["PRESUPUESTO_REFERENCIAL_USD", round(float(monto_ref or 0.0), 2)])
+
+    try:
+        import openpyxl  # type: ignore
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Orden_Compra_Corr"
+        for fila in filas:
+            ws.append(fila)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    except Exception:
+        out = io.StringIO()
+        writer = csv.writer(out)
+        for fila in filas:
+            writer.writerow(fila)
+        return out.getvalue().encode("utf-8-sig"), "text/csv"
 
 
 def parsear_cpc_desde_archivo(uploaded_file) -> list[dict]:
@@ -559,20 +812,8 @@ def generar_docx_bytes(
     return buf.getvalue()
 
 
-def _sanear_para_json(valor):
-    if valor is None or isinstance(valor, (bool, int, float, str)):
-        return valor
-    if isinstance(valor, dict):
-        return {str(k): _sanear_para_json(v) for k, v in valor.items()}
-    if isinstance(valor, (list, tuple, set)):
-        return [_sanear_para_json(v) for v in valor]
-    if hasattr(valor, "name") and hasattr(valor, "getvalue"):
-        return f"[UploadedFile:{getattr(valor, 'name', 'archivo')}]"
-    return str(valor)
-
-
 def construir_respaldo_zip() -> bytes:
-    """Empaqueta estado del proyecto, catálogo CPC, borradores y branding en un ZIP."""
+    """Empaqueta estado del proyecto, catálogo CPC, modelos, proyectos, borradores y branding en un ZIP."""
     buf = io.BytesIO()
     estado_cp = {
         str(k): _sanear_para_json(v)
@@ -581,6 +822,7 @@ def construir_respaldo_zip() -> bytes:
     }
     manifesto = {
         "exportado_en": datetime.now().isoformat(timespec="seconds"),
+        "proyecto": st.session_state.get("cp_proyecto_actual", ""),
         "entidad": st.session_state.get("cp_entidad", ""),
         "estado_cp": estado_cp,
         "normativa_activa": [
@@ -597,7 +839,14 @@ def construir_respaldo_zip() -> bytes:
         if CPC_STORE.exists():
             zf.write(CPC_STORE, arcname="data/cpc/catalogo_cpc.json")
 
-        for carpeta in (CPC_HIST, PLANTILLAS_DIR, EXPEDIENTES_DIR, BRANDING_DIR):
+        for carpeta in (
+            CPC_HIST,
+            PLANTILLAS_DIR,
+            MODELOS_DOC_DIR,
+            PROYECTOS_DIR,
+            EXPEDIENTES_DIR,
+            BRANDING_DIR,
+        ):
             for archivo in sorted(carpeta.glob("*")):
                 if archivo.is_file() and archivo.name != ".gitkeep":
                     rel = archivo.relative_to(BASE_DIR).as_posix()
@@ -671,7 +920,10 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
     subtotal_total = 0.0
 
     if seleccion:
-        st.markdown("**Cantidades y estimación previa por código CPC seleccionado** *(el presupuesto referencial definitivo se fija en Estudio de Mercado o Simulación de Catálogo)*")
+        st.markdown(
+            "**Cantidades y estimación previa por código CPC seleccionado** "
+            "*(el presupuesto referencial definitivo se fija en Estudio de Mercado o Simulación de Catálogo)*"
+        )
         for idx, etiqueta in enumerate(seleccion):
             info = etiquetas[etiqueta]
             cod = info["codigo"]
@@ -830,10 +1082,13 @@ def render_presupuesto_por_etapa(proceso: str, slug: str, subtotal_previo_cpc: f
 
 st.markdown(ESTILOS_EPRO, unsafe_allow_html=True)
 
+st.session_state.setdefault("cp_proyecto_actual", "Proyecto Principal")
 st.session_state.setdefault("cp_entidad", "")
 st.session_state.setdefault("cp_docs_generados", {})
 st.session_state.setdefault("cp_tipo_compra", "Bien")
 st.session_state.setdefault("cp_ambito", "Planta Central")
+st.session_state.setdefault("cp_tipo_recursos", "Solo recursos presentes")
+st.session_state.setdefault("cp_detalle_plurianual", "")
 st.session_state.setdefault("cp_cpc_seleccion", [])
 st.session_state.setdefault("cp_cpc_cantidades", {})
 st.session_state.setdefault("cp_cpc_precios", {})
@@ -898,6 +1153,7 @@ with st.sidebar:
             "0. Repositorio Legal Vigente",
             "0.5 Catálogo CPC SERCOP",
             "1. Proyecto y Actores",
+            "1.5 Modelos de Documentos",
             "2. Módulos Art. 17 RGLOSNCP",
             "3. Respaldo y Restauración",
         ],
@@ -913,7 +1169,7 @@ st.markdown(
         <div>
             <span class="epro-badge">Art. 17 RGLOSNCP · Marca Blanca</span>
             <h1 class="epro-hero-title">Sistema de Contratación Pública</h1>
-            <p class="epro-hero-sub">Entidad: <strong>{st.session_state.get("cp_entidad") or "Por definir"}</strong> · Gestión normativa, CPC, comparativa y expedientes</p>
+            <p class="epro-hero-sub">Proyecto: <strong>{st.session_state.get("cp_proyecto_actual") or "Sin nombre"}</strong> · Entidad: <strong>{st.session_state.get("cp_entidad") or "Por definir"}</strong></p>
         </div>
         {f'<img src="{logo_uri}" style="max-height:58px;border-radius:8px;background:#FFFFFF;padding:4px 8px;" />' if logo_uri else '<div style="font-weight:800;font-size:1.2rem;color:#FFA25C;">E-PRO</div>'}
     </div>
@@ -921,7 +1177,51 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# Barra de gestión multi-proyecto (Nuevo Proyecto / Guardar / Cargar)
+with st.container():
+    pb1, pb2, pb3, pb4 = st.columns([2.2, 1.8, 1.0, 1.0])
+    with pb1:
+        nombre_proy_input = st.text_input(
+            "Nombre del proyecto activo",
+            value=st.session_state.get("cp_proyecto_actual", "Proyecto Principal"),
+            key="cp_nombre_proy_input",
+        )
+    with pb2:
+        guardados = listar_proyectos()
+        sel_proy = st.selectbox(
+            "Proyectos guardados",
+            options=[""] + guardados,
+            key="cp_sel_proy_guardado",
+            format_func=lambda x: "Seleccionar para abrir..." if x == "" else x,
+        )
+    with pb3:
+        st.write("")
+        if st.button("Nuevo proyecto", use_container_width=True, key="cp_btn_nuevo_proy"):
+            ok, msg = crear_nuevo_proyecto(nombre_proy_input)
+            if ok:
+                st.success(msg)
+                st.rerun()
+            else:
+                st.warning(msg)
+    with pb4:
+        st.write("")
+        if st.button("Guardar proyecto", type="primary", use_container_width=True, key="cp_btn_guardar_proy"):
+            ok, msg = guardar_proyecto_actual(nombre_proy_input)
+            if ok:
+                st.success(msg)
+                st.rerun()
+            else:
+                st.warning(msg)
+    if sel_proy and st.button(f"Abrir proyecto '{sel_proy}'", key="cp_btn_abrir_proy"):
+        ok, msg = cargar_proyecto(sel_proy)
+        if ok:
+            st.success(msg)
+            st.rerun()
+        else:
+            st.error(msg)
+
 normas_activas = [p for p in sorted(NORMATIVA_VIGENTE.glob("*")) if p.name != ".gitkeep"]
+modelos_meta = cargar_modelos_meta()
 
 if vista == "0. Repositorio Legal Vigente":
     st.markdown('<div class="epro-card">', unsafe_allow_html=True)
@@ -1042,6 +1342,24 @@ elif vista == "1. Proyecto y Actores":
             key="cp_cpc_monto",
             placeholder="Ej. 530701 — Presupuesto referencial pendiente de estudio",
         )
+
+    rec_col1, rec_col2 = st.columns([1.4, 2.6])
+    with rec_col1:
+        rec_opts = ["Solo recursos presentes", "Recursos presentes y plurianuales"]
+        rec_actual = st.session_state.get("cp_tipo_recursos", "Solo recursos presentes")
+        st.radio(
+            "Disponibilidad de recursos",
+            rec_opts,
+            index=rec_opts.index(rec_actual) if rec_actual in rec_opts else 0,
+            key="cp_tipo_recursos",
+        )
+    with rec_col2:
+        st.text_input(
+            "Detalle / certificación plurianual (si aplica)",
+            key="cp_detalle_plurianual",
+            placeholder="Ej. Años fiscales 2026–2027, dictamen MEF/finanzas...",
+        )
+
     st.caption(
         "El presupuesto referencial no se fija al inicio: se calcula en el Módulo 2 mediante Estudio de Mercado o Simulación de Catálogo Electrónico."
     )
@@ -1104,6 +1422,65 @@ elif vista == "1. Proyecto y Actores":
         st.text_input("Máxima Autoridad / Delegado", key="cp_max_aut")
     st.markdown("</div>", unsafe_allow_html=True)
 
+elif vista == "1.5 Modelos de Documentos":
+    st.markdown('<div class="epro-card">', unsafe_allow_html=True)
+    st.subheader("Modelos de Documentos Institucionales")
+    st.caption(
+        "Carga la estructura/plantilla de cada documento obligatorio. Al redactar en el Módulo 2, el sistema integrará "
+        "esta estructura junto con la normativa legal vigente cargada en el Repositorio."
+    )
+
+    m_col1, m_col2 = st.columns([1.4, 2.0])
+    with m_col1:
+        tipo_mod = st.selectbox("Tipo de documento", TIPOS_MODELO_DOCUMENTO, key="cp_tipo_modelo_sel")
+        archivo_mod = st.file_uploader(
+            "Subir modelo (DOCX, PDF, XLSX, CSV, TXT, MD)",
+            type=["docx", "pdf", "xlsx", "csv", "txt", "md"],
+            key="cp_upload_modelo_doc",
+        )
+        notas_mod = st.text_area(
+            "Estructura / secciones obligatorias o instrucciones adicionales",
+            value=modelos_meta.get(tipo_mod, {}).get("estructura_texto", ""),
+            height=150,
+            key="cp_notas_modelo_doc",
+        )
+        if st.button("Guardar modelo de documento", type="primary", key="cp_btn_guardar_modelo"):
+            slug_m = hashlib.md5(tipo_mod.encode("utf-8")).hexdigest()[:10]
+            nombre_archivo = ""
+            if archivo_mod is not None:
+                nombre_archivo = f"{slug_m}_{archivo_mod.name}"
+                (MODELOS_DOC_DIR / nombre_archivo).write_bytes(bytes(archivo_mod.getbuffer()))
+                texto_extraido = extraer_texto_archivo(archivo_mod)
+            else:
+                prev_entry = modelos_meta.get(tipo_mod, {})
+                nombre_archivo = prev_entry.get("archivo", "")
+                texto_extraido = prev_entry.get("texto_extraido", "")
+
+            modelos_meta[tipo_mod] = {
+                "archivo": nombre_archivo,
+                "estructura_texto": notas_mod,
+                "texto_extraido": texto_extraido,
+                "actualizado_en": datetime.now().isoformat(timespec="seconds"),
+            }
+            guardar_modelos_meta(modelos_meta)
+            st.success(f"Modelo guardado para: {tipo_mod}")
+            st.rerun()
+
+    with m_col2:
+        st.markdown("**Estado de modelos configurados**")
+        resumen = []
+        for t in TIPOS_MODELO_DOCUMENTO:
+            info = modelos_meta.get(t, {})
+            resumen.append(
+                {
+                    "Documento": t,
+                    "Archivo": info.get("archivo") or "—",
+                    "Estructura/Notas": "Configurada" if (info.get("estructura_texto") or info.get("texto_extraido")) else "Pendiente",
+                }
+            )
+        st.dataframe(resumen, use_container_width=True, hide_index=True)
+    st.markdown("</div>", unsafe_allow_html=True)
+
 elif vista == "2. Módulos Art. 17 RGLOSNCP":
     st.markdown('<div class="epro-card">', unsafe_allow_html=True)
     st.subheader("Módulos por Proceso — Art. 17 RGLOSNCP")
@@ -1114,8 +1491,8 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
     )
     slug = hashlib.md5(proceso.encode()).hexdigest()[:8]
 
-    st.markdown("**Configuración inicial del proceso (Tipo de compra, CPC, cantidades y antecedentes)**")
-    p1, p2 = st.columns(2)
+    st.markdown("**Configuración inicial del proceso (Tipo de compra, recursos, CPC, cantidades y antecedentes)**")
+    p1, p2, p3 = st.columns([1.2, 1.4, 1.4])
     with p1:
         tipo_proc = st.selectbox(
             "Tipo de compra del proceso",
@@ -1125,6 +1502,16 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
         )
         st.session_state["cp_tipo_compra"] = tipo_proc
     with p2:
+        rec_opts = ["Solo recursos presentes", "Recursos presentes y plurianuales"]
+        rec_actual = st.session_state.get("cp_tipo_recursos", "Solo recursos presentes")
+        rec_proc = st.radio(
+            "Recursos",
+            rec_opts,
+            index=rec_opts.index(rec_actual) if rec_actual in rec_opts else 0,
+            key=f"cp_rec_proc_{slug}",
+        )
+        st.session_state["cp_tipo_recursos"] = rec_proc
+    with p3:
         venc_proc = st.text_input(
             "Fecha de vencimiento contratación anterior",
             value=st.session_state.get("cp_venc_anterior", ""),
@@ -1200,6 +1587,10 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
     st.divider()
     st.subheader(f"Generador: {sel_doc}")
 
+    tipo_mod_asociado = mapear_tipo_documento_a_modelo(sel_doc, st.session_state.get("cp_tipo_compra", "Bien"))
+    modelo_guardado = modelos_meta.get(tipo_mod_asociado, {})
+    st.caption(f"Modelo institucional asociado: **{tipo_mod_asociado}** ({modelo_guardado.get('archivo') or 'estructura base'})")
+
     criterio_txt = []
     if st.session_state.get("cp_valor_precio"):
         criterio_txt.append("precio más bajo / menor costo")
@@ -1235,23 +1626,39 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
         ref_fijado = float(st.session_state.get("cp_presupuesto_referencial") or 0.0)
         monto_doc = ref_fijado if ref_fijado > 0 else presupuesto_ref
         origen_doc = st.session_state.get("cp_origen_presupuesto") if ref_fijado > 0 else origen_ref
+        fundamento_norm = extraer_fundamento_normativo_relevante(tipo_mod_asociado)
+        estructura_modelo_txt = (
+            modelo_guardado.get("estructura_texto")
+            or modelo_guardado.get("texto_extraido", "")[:1200]
+            or "Aplicar estructura estándar del modelo institucional."
+        )
+        recursos_txt = st.session_state.get("cp_tipo_recursos", "Solo recursos presentes")
+        detalle_pluri = st.session_state.get("cp_detalle_plurianual", "").strip()
 
         borrador = f"""MEMORANDO / DOCUMENTO: {sel_doc.upper()}
+MODELO APLICADO: {tipo_mod_asociado}
 ENTIDAD CONTRATANTE: {st.session_state.get("cp_entidad") or "[Entidad Contratante]"}
 ÁMBITO: {st.session_state.get("cp_ambito") or "Planta Central"}
 PROCESO (ART. 17 RGLOSNCP): {proceso}
 TIPO DE COMPRA: {st.session_state.get("cp_tipo_compra", "Bien")} | VIGENCIA TECNOLÓGICA: {vig_txt}
+RECURSOS: {recursos_txt}{f" ({detalle_pluri})" if detalle_pluri else ""}
 OBJETO DE CONTRATACIÓN: {objeto_doc or "[Ingresar objeto de contratación]"}
 CRITERIO MEJOR VALOR POR DINERO: {criterio_final}
 NORMATIVA VIGENTE DE REFERENCIA: {normas_ref}
 CONTRATACIÓN ANTERIOR ADJUNTA: {st.session_state.get("cp_nombre_doc_anterior") or "No adjunta"}
-MODELO INSTITUCIONAL: {modelo_inst.name if modelo_inst else "Redacción base conforme normativa vigente"}
+MODELO INSTITUCIONAL: {modelo_inst.name if modelo_inst else (modelo_guardado.get("archivo") or "Redacción base conforme normativa vigente")}
 DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
 
 1. ANTECEDENTES Y JUSTIFICACIÓN COMPARATIVA
 {justificacion_comp}
 
-2. DETALLE CPC, CANTIDADES Y PRESUPUESTO REFERENCIAL
+2. FUNDAMENTO NORMATIVO VINCULADO (REPOSITORIO LEGAL)
+{fundamento_norm}
+
+3. ESTRUCTURA DEL MODELO INSTITUCIONAL
+{estructura_modelo_txt}
+
+4. DETALLE CPC, CANTIDADES Y PRESUPUESTO REFERENCIAL
 {lineas_cpc}
 - Estimación previa CPC: ${subtotal_cpc:,.2f}
 - Partida presupuestaria / Ref. inicial: {st.session_state.get("cp_cpc_monto") or "Por registrar"}
@@ -1259,7 +1666,7 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
 - Sustento del presupuesto: {origen_doc}
 - Análisis de valor por dinero: {criterio_final}.
 
-3. RESPONSABLES Y FIRMAS
+5. RESPONSABLES Y FIRMAS
 - Unidad Requirente: {st.session_state.get("cp_u_req") or "Por asignar"}
 - Gestor de Contratación: {st.session_state.get("cp_gestor") or "Por asignar"}
 - Responsable Administrativo: {st.session_state.get("cp_resp_adm") or "Por asignar"}
@@ -1297,7 +1704,7 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
             unsafe_allow_html=True,
         )
 
-        d1, d2 = st.columns(2)
+        d1, d2, d3 = st.columns(3)
         with d1:
             st.download_button(
                 "Descargar documento (.txt)",
@@ -1324,13 +1731,30 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
                 )
             else:
                 st.caption("Instala `python-docx` en `requirements.txt` para exportar `.docx` con imagen incrustada.")
+        with d3:
+            ref_fijado = float(st.session_state.get("cp_presupuesto_referencial") or 0.0)
+            excel_bytes, excel_mime = generar_excel_orden_compra_correspondencia(
+                entidad=st.session_state.get("cp_entidad", ""),
+                objeto=objeto_doc,
+                tipo_recursos=st.session_state.get("cp_tipo_recursos", "Solo recursos presentes"),
+                items_cpc=items_cpc,
+                monto_ref=ref_fijado if ref_fijado > 0 else presupuesto_ref,
+            )
+            ext_excel = "xlsx" if "spreadsheetml" in excel_mime else "csv"
+            st.download_button(
+                f"Orden compra corr. (.{ext_excel})",
+                data=excel_bytes,
+                file_name=f"orden_compra_correspondencia.{ext_excel}",
+                mime=excel_mime,
+                use_container_width=True,
+            )
     st.markdown("</div>", unsafe_allow_html=True)
 
 else:
     st.markdown('<div class="epro-card">', unsafe_allow_html=True)
     st.subheader("Respaldo y Restauración del Sistema")
     st.caption(
-        "Descarga un ZIP con tu estado, catálogo CPC, plantillas, expedientes y branding. "
+        "Descarga un ZIP con tu estado, catálogo CPC, modelos institucionales, proyectos guardados, expedientes y branding. "
         "Ideal para cerrar sesión en Streamlit Cloud o migrar entre clientes."
     )
 
