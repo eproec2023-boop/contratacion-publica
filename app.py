@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import re
+import zipfile
 import streamlit as st
 
 st.set_page_config(
@@ -528,6 +529,73 @@ def generar_docx_bytes(
     return buf.getvalue()
 
 
+def construir_respaldo_zip() -> bytes:
+    """Empaqueta estado del proyecto, catálogo CPC, borradores y branding en un ZIP."""
+    buf = io.BytesIO()
+    manifesto = {
+        "exportado_en": datetime.now().isoformat(timespec="seconds"),
+        "entidad": st.session_state.get("cp_entidad", ""),
+        "estado_cp": {
+            k: v
+            for k, v in st.session_state.items()
+            if str(k).startswith("cp_") and not isinstance(v, (bytes, bytearray))
+        },
+        "normativa_activa": [
+            p.name for p in sorted(NORMATIVA_VIGENTE.glob("*")) if p.name != ".gitkeep"
+        ],
+    }
+
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("backup_manifest.json", json.dumps(manifesto, ensure_ascii=False, indent=2))
+
+        if CPC_STORE.exists():
+            zf.write(CPC_STORE, arcname="data/cpc/catalogo_cpc.json")
+
+        for carpeta in (CPC_HIST, PLANTILLAS_DIR, EXPEDIENTES_DIR, BRANDING_DIR):
+            for archivo in sorted(carpeta.glob("*")):
+                if archivo.is_file() and archivo.name != ".gitkeep":
+                    rel = archivo.relative_to(BASE_DIR).as_posix()
+                    zf.write(archivo, arcname=rel)
+
+        docs = st.session_state.get("cp_docs_generados", {})
+        for idx, (clave, contenido) in enumerate(docs.items(), start=1):
+            nombre_seguro = re.sub(r"[^A-Za-z0-9_-]+", "_", clave)[:60]
+            zf.writestr(f"borradores/{idx:02d}_{nombre_seguro}.txt", contenido)
+
+    return buf.getvalue()
+
+
+def restaurar_respaldo_zip(uploaded_zip) -> tuple[bool, str]:
+    """Restaura estado cp_*, catálogo CPC y archivos de respaldo desde un ZIP."""
+    try:
+        raw = bytes(uploaded_zip.getbuffer())
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            nombres = set(zf.namelist())
+            if "backup_manifest.json" not in nombres:
+                return False, "El archivo ZIP no contiene backup_manifest.json."
+
+            manifesto = json.loads(zf.read("backup_manifest.json").decode("utf-8"))
+            estado_cp = manifesto.get("estado_cp", {})
+            if isinstance(estado_cp, dict):
+                for k, v in estado_cp.items():
+                    if str(k).startswith("cp_"):
+                        st.session_state[k] = v
+
+            base_resolved = BASE_DIR.resolve()
+            for miembro in zf.namelist():
+                if miembro.endswith("/") or miembro == "backup_manifest.json" or miembro.startswith("borradores/"):
+                    continue
+                destino = (BASE_DIR / miembro).resolve()
+                if base_resolved not in destino.parents and destino != base_resolved:
+                    continue
+                destino.parent.mkdir(parents=True, exist_ok=True)
+                destino.write_bytes(zf.read(miembro))
+
+        return True, "Respaldo restaurado correctamente."
+    except Exception as e:
+        return False, f"Error al restaurar el respaldo: {e}"
+
+
 def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tuple[list[dict], float]:
     catalogo = cargar_catalogo_cpc()
     filtrados = [c for c in catalogo if normalizar_tipo_cpc(c.get("tipo", "Bien")) == tipo_compra]
@@ -673,6 +741,7 @@ with st.sidebar:
             "0.5 Catálogo CPC SERCOP",
             "1. Proyecto y Actores",
             "2. Módulos Art. 17 RGLOSNCP",
+            "3. Respaldo y Restauración",
         ],
         key="cp_vista",
     )
@@ -861,7 +930,7 @@ elif vista == "1. Proyecto y Actores":
         st.text_input("Máxima Autoridad / Delegado", key="cp_max_aut")
     st.markdown("</div>", unsafe_allow_html=True)
 
-else:
+elif vista == "2. Módulos Art. 17 RGLOSNCP":
     st.markdown('<div class="epro-card">', unsafe_allow_html=True)
     st.subheader("Módulos por Proceso — Art. 17 RGLOSNCP")
     proceso = st.selectbox(
@@ -1073,4 +1142,42 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
                 )
             else:
                 st.caption("Instala `python-docx` en `requirements.txt` para exportar `.docx` con imagen incrustada.")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+else:
+    st.markdown('<div class="epro-card">', unsafe_allow_html=True)
+    st.subheader("Respaldo y Restauración del Sistema")
+    st.caption(
+        "Descarga un ZIP con tu estado, catálogo CPC, plantillas, expedientes y branding. "
+        "Ideal para cerrar sesión en Streamlit Cloud o migrar entre clientes."
+    )
+
+    zip_bytes = construir_respaldo_zip()
+    nombre_zip = f"respaldo_contratacion_{datetime.now().strftime('%Y%m%d_%H%M')}.zip"
+    st.download_button(
+        "Descargar respaldo completo (.zip)",
+        data=zip_bytes,
+        file_name=nombre_zip,
+        mime="application/zip",
+        type="primary",
+        use_container_width=True,
+    )
+
+    st.divider()
+    archivo_rest = st.file_uploader(
+        "Subir respaldo (.zip) para restaurar",
+        type=["zip"],
+        key="cp_upload_backup_zip",
+    )
+    confirmar = st.checkbox(
+        "Confirmo que deseo sobrescribir el estado actual con este respaldo",
+        key="cp_confirm_restore",
+    )
+    if archivo_rest and st.button("Restaurar respaldo", disabled=not confirmar, key="cp_btn_restore"):
+        ok, msg = restaurar_respaldo_zip(archivo_rest)
+        if ok:
+            st.success(msg)
+            st.rerun()
+        else:
+            st.error(msg)
     st.markdown("</div>", unsafe_allow_html=True)
