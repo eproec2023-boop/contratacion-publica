@@ -1,4 +1,5 @@
 import base64
+import csv
 from datetime import datetime
 import hashlib
 import io
@@ -332,7 +333,7 @@ def extraer_texto_archivo(uploaded_file) -> str:
     raw = bytes(uploaded_file.getbuffer())
 
     if nombre.endswith((".txt", ".md", ".csv", ".json")):
-        for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        for enc in ("utf-8-sig", "utf-8", "latin-1", "cp1252"):
             try:
                 return raw.decode(enc)
             except UnicodeDecodeError:
@@ -365,7 +366,7 @@ def extraer_texto_archivo(uploaded_file) -> str:
 
 
 def parsear_cpc_desde_archivo(uploaded_file) -> list[dict]:
-    """Carga únicamente código CPC y descripción (sin detectar ni asignar tipo)."""
+    """Carga código CPC y descripción respetando comillas y texto íntegro del archivo."""
     nombre = uploaded_file.name.lower()
     raw = bytes(uploaded_file.getbuffer())
     encontrados: list[dict] = []
@@ -381,13 +382,13 @@ def parsear_cpc_desde_archivo(uploaded_file) -> list[dict]:
             wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
             for ws in wb.worksheets:
                 for row in ws.iter_rows(values_only=True):
-                    vals = [str(c).strip() if c is not None else "" for c in row]
-                    if not any(vals):
+                    vals = [str(c) if c is not None else "" for c in row]
+                    if not any(v.strip() for v in vals):
                         continue
                     cod_idx = None
                     codigo = ""
                     for idx, val in enumerate(vals):
-                        compacto = re.sub(r"[.\s-]", "", val)
+                        compacto = re.sub(r"[.\s-]", "", val.strip())
                         if re.fullmatch(r"\d{5,12}", compacto):
                             cod_idx = idx
                             codigo = compacto
@@ -396,8 +397,9 @@ def parsear_cpc_desde_archivo(uploaded_file) -> list[dict]:
                         continue
                     desc = ""
                     for idx, val in enumerate(vals):
-                        if idx != cod_idx and len(val) >= 2 and not re.fullmatch(r"[\d.,\s-]+", val):
-                            desc = val
+                        v_strip = val.strip()
+                        if idx != cod_idx and len(v_strip) >= 2 and not re.fullmatch(r"[\d.,\s-]+", v_strip):
+                            desc = v_strip
                             break
                     encontrados.append({"codigo": codigo, "descripcion": desc or "Sin descripción"})
             wb.close()
@@ -414,23 +416,26 @@ def parsear_cpc_desde_archivo(uploaded_file) -> list[dict]:
 
     else:
         texto = extraer_texto_archivo(uploaded_file)
-        for linea in texto.splitlines():
-            limpia = linea.strip()
-            if not limpia or limpia.lower().startswith(("codigo,", "código,", "cpc,", "codigo;", "cpc;")):
+        muestra = "\n".join(texto.splitlines()[:25])
+        delim = (
+            ";"
+            if muestra.count(";") > muestra.count(",")
+            else ("\t" if muestra.count("\t") > muestra.count(",") else ",")
+        )
+        reader = csv.reader(io.StringIO(texto), delimiter=delim)
+        for fila in reader:
+            if not fila or not any(c.strip() for c in fila):
                 continue
-            sep = ";" if ";" in limpia else ("\t" if "\t" in limpia else ",")
-            partes = [p.strip().strip('"') for p in limpia.split(sep)] if sep in limpia else [limpia]
-            compacto0 = re.sub(r"[.\s-]", "", partes[0] if partes else "")
-            cod_match = re.search(r"\b\d{5,12}\b", compacto0) or re.search(
-                r"\b\d{7,12}\b", re.sub(r"[.\s-]", "", limpia)
-            )
-            if cod_match:
-                codigo = cod_match.group(0)
-                if len(partes) >= 2:
-                    desc = partes[1] or "Sin descripción"
-                else:
-                    desc = limpia.replace(codigo, "").strip(" -–—|:/") or "Sin descripción"
-                encontrados.append({"codigo": codigo, "descripcion": desc})
+            primera = fila[0].strip()
+            if primera.lower() in ("cpc n9", "codigo", "código", "cpc", "indicaciones") or primera.startswith(
+                ("1. ", "2. ")
+            ):
+                continue
+            compacto = re.sub(r"[.\s-]", "", primera)
+            if not re.fullmatch(r"\d{5,12}", compacto):
+                continue
+            desc = fila[1].strip() if len(fila) > 1 and fila[1].strip() else "Sin descripción"
+            encontrados.append({"codigo": compacto, "descripcion": desc})
         st.session_state["cp_cpc_last_error"] = ""
 
     dedup: dict[str, dict] = {}
@@ -654,6 +659,12 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
     )
     st.session_state["cp_cpc_seleccion"] = seleccion
 
+    if seleccion:
+        with st.expander("Ver descripción íntegra del CPC seleccionado (sin recorte visual)", expanded=True):
+            for etiqueta in seleccion:
+                info = etiquetas[etiqueta]
+                st.markdown(f"- **`{info['codigo']}`:** {info['descripcion']}")
+
     cantidades_prev = st.session_state.get("cp_cpc_cantidades", {})
     precios_prev = st.session_state.get("cp_cpc_precios", {})
     items_resultado: list[dict] = []
@@ -666,7 +677,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
             cod = info["codigo"]
             col_a, col_b, col_c, col_d = st.columns([3, 1.2, 1.2, 1.2])
             with col_a:
-                st.write(f"`{cod}` — {info['descripcion']}")
+                st.markdown(f"`{cod}` — {info['descripcion']}")
             with col_b:
                 cant = st.number_input(
                     "Cantidad",
