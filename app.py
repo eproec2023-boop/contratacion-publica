@@ -554,24 +554,40 @@ def generar_docx_bytes(
     return buf.getvalue()
 
 
+def _sanear_para_json(valor):
+    if valor is None or isinstance(valor, (bool, int, float, str)):
+        return valor
+    if isinstance(valor, dict):
+        return {str(k): _sanear_para_json(v) for k, v in valor.items()}
+    if isinstance(valor, (list, tuple, set)):
+        return [_sanear_para_json(v) for v in valor]
+    if hasattr(valor, "name") and hasattr(valor, "getvalue"):
+        return f"[UploadedFile:{getattr(valor, 'name', 'archivo')}]"
+    return str(valor)
+
+
 def construir_respaldo_zip() -> bytes:
     """Empaqueta estado del proyecto, catálogo CPC, borradores y branding en un ZIP."""
     buf = io.BytesIO()
+    estado_cp = {
+        str(k): _sanear_para_json(v)
+        for k, v in st.session_state.items()
+        if str(k).startswith("cp_")
+    }
     manifesto = {
         "exportado_en": datetime.now().isoformat(timespec="seconds"),
         "entidad": st.session_state.get("cp_entidad", ""),
-        "estado_cp": {
-            k: v
-            for k, v in st.session_state.items()
-            if str(k).startswith("cp_") and not isinstance(v, (bytes, bytearray))
-        },
+        "estado_cp": estado_cp,
         "normativa_activa": [
             p.name for p in sorted(NORMATIVA_VIGENTE.glob("*")) if p.name != ".gitkeep"
         ],
     }
 
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("backup_manifest.json", json.dumps(manifesto, ensure_ascii=False, indent=2))
+        zf.writestr(
+            "backup_manifest.json",
+            json.dumps(manifesto, ensure_ascii=False, indent=2, default=str),
+        )
 
         if CPC_STORE.exists():
             zf.write(CPC_STORE, arcname="data/cpc/catalogo_cpc.json")
@@ -583,9 +599,10 @@ def construir_respaldo_zip() -> bytes:
                     zf.write(archivo, arcname=rel)
 
         docs = st.session_state.get("cp_docs_generados", {})
-        for idx, (clave, contenido) in enumerate(docs.items(), start=1):
-            nombre_seguro = re.sub(r"[^A-Za-z0-9_-]+", "_", clave)[:60]
-            zf.writestr(f"borradores/{idx:02d}_{nombre_seguro}.txt", contenido)
+        if isinstance(docs, dict):
+            for idx, (clave, contenido) in enumerate(docs.items(), start=1):
+                nombre_seguro = re.sub(r"[^A-Za-z0-9_-]+", "_", str(clave))[:60]
+                zf.writestr(f"borradores/{idx:02d}_{nombre_seguro}.txt", str(contenido))
 
     return buf.getvalue()
 
@@ -632,7 +649,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
         f"Códigos CPC SERCOP (búsqueda por código o descripción · Tipo elegido: {tipo_compra})",
         options=list(etiquetas.keys()),
         default=valid_defaults,
-        key=selection_key,
+        key=seleccion_key,
         placeholder="Escribe un código CPC o palabra clave...",
     )
     st.session_state["cp_cpc_seleccion"] = seleccion
@@ -698,6 +715,7 @@ st.markdown(ESTILOS_EPRO, unsafe_allow_html=True)
 st.session_state.setdefault("cp_entidad", "")
 st.session_state.setdefault("cp_docs_generados", {})
 st.session_state.setdefault("cp_tipo_compra", "Bien")
+st.session_state.setdefault("cp_ambito", "Planta Central")
 st.session_state.setdefault("cp_cpc_seleccion", [])
 st.session_state.setdefault("cp_cpc_cantidades", {})
 st.session_state.setdefault("cp_cpc_precios", {})
@@ -876,6 +894,12 @@ elif vista == "1. Proyecto y Actores":
     st.subheader("Ficha del Proyecto y Actores")
     st.text_area("Objeto de contratación", key="cp_objeto", height=90)
 
+    ambitos = [
+        "Planta Central",
+        "Regional / Desconcentrada",
+        "Dirección Provincial",
+        "Dirección Distrital",
+    ]
     c1, c2, c3 = st.columns(3)
     with c1:
         tipo_compra = st.selectbox(
@@ -885,7 +909,13 @@ elif vista == "1. Proyecto y Actores":
             key="cp_tipo_compra",
         )
     with c2:
-        st.selectbox("Ámbito", ["Planta Central", "Regional / Desconcentrada"], key="cp_ambito")
+        ambito_actual = st.session_state.get("cp_ambito", "Planta Central")
+        st.selectbox(
+            "Ámbito",
+            ambitos,
+            index=ambitos.index(ambito_actual) if ambito_actual in ambitos else 0,
+            key="cp_ambito",
+        )
     with c3:
         st.text_input("Presupuesto referencial / Partida", key="cp_cpc_monto")
 
@@ -1076,6 +1106,7 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
 
         borrador = f"""MEMORANDO / DOCUMENTO: {sel_doc.upper()}
 ENTIDAD CONTRATANTE: {st.session_state.get("cp_entidad") or "[Entidad Contratante]"}
+ÁMBITO: {st.session_state.get("cp_ambito") or "Planta Central"}
 PROCESO (ART. 17 RGLOSNCP): {proceso}
 TIPO DE COMPRA: {st.session_state.get("cp_tipo_compra", "Bien")} | VIGENCIA TECNOLÓGICA: {vig_txt}
 OBJETO DE CONTRATACIÓN: {objeto_doc or "[Ingresar objeto de contratación]"}
