@@ -671,7 +671,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
     subtotal_total = 0.0
 
     if seleccion:
-        st.markdown("**Cantidades por código CPC seleccionado**")
+        st.markdown("**Cantidades y estimación previa por código CPC seleccionado** *(el presupuesto referencial definitivo se fija en Estudio de Mercado o Simulación de Catálogo)*")
         for idx, etiqueta in enumerate(seleccion):
             info = etiquetas[etiqueta]
             cod = info["codigo"]
@@ -688,7 +688,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
                 )
             with col_c:
                 p_unit = st.number_input(
-                    "V. unit. ref. ($)",
+                    "Estimación previa ($)",
                     min_value=0.0,
                     value=float(precios_prev.get(cod, 0.0)),
                     step=0.01,
@@ -697,7 +697,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
             with col_d:
                 sub = cant * p_unit
                 subtotal_total += sub
-                st.metric("Subtotal", f"${sub:,.2f}")
+                st.metric("Subtotal previo", f"${sub:,.2f}")
 
             cantidades_prev[cod] = cant
             precios_prev[cod] = p_unit
@@ -721,6 +721,113 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
     return items_resultado, subtotal_total
 
 
+def render_presupuesto_por_etapa(proceso: str, slug: str, subtotal_previo_cpc: float) -> tuple[float, str, str]:
+    """Calcula el presupuesto referencial según el proceso: Simulación en Catálogo Electrónico o Estudio de Mercado en los demás."""
+    es_catalogo = "Catálogo Electrónico" in proceso
+    st.divider()
+
+    if es_catalogo:
+        st.subheader("Simulación de Compra en Catálogo Electrónico (3.5-DA-P02)")
+        st.caption(
+            "En Catálogo Electrónico no se realiza estudio de mercado; el presupuesto referencial / monto de orden de compra se determina con la simulación SOCE."
+        )
+        s1, s2, s3 = st.columns(3)
+        with s1:
+            monto_sim = st.number_input(
+                "Monto simulado en Catálogo Electrónico ($)",
+                min_value=0.0,
+                value=float(st.session_state.get("cp_sim_catalogo_monto", subtotal_previo_cpc)),
+                step=1.0,
+                key=f"cp_sim_cat_{slug}",
+            )
+        with s2:
+            flete_sim = st.number_input(
+                "Flete / envío / recargo adicional ($)",
+                min_value=0.0,
+                value=float(st.session_state.get("cp_sim_catalogo_flete", 0.0)),
+                step=1.0,
+                key=f"cp_flete_cat_{slug}",
+            )
+        with s3:
+            ref_sim_codigo = st.text_input(
+                "Código / referencia simulación SOCE",
+                value=st.session_state.get("cp_sim_soce_ref", ""),
+                placeholder="Ej. SIM-SOCE-2026-001",
+                key=f"cp_soce_ref_{slug}",
+            )
+        total_ref = monto_sim + flete_sim
+        origen = f"Simulación de Compra en Catálogo Electrónico ({ref_sim_codigo or 'sin código SOCE'})"
+        st.session_state["cp_sim_catalogo_monto"] = monto_sim
+        st.session_state["cp_sim_catalogo_flete"] = flete_sim
+        st.session_state["cp_sim_soce_ref"] = ref_sim_codigo
+    else:
+        st.subheader("Estudio de Mercado — Determinación del Presupuesto Referencial")
+        st.caption(
+            "Ingresa las proformas o cotizaciones recabadas en el estudio de mercado para calcular el presupuesto referencial."
+        )
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            prof_1 = st.number_input(
+                "Proforma / Cotización 1 ($)",
+                min_value=0.0,
+                value=float(st.session_state.get("cp_prof_1", subtotal_previo_cpc)),
+                step=1.0,
+                key=f"cp_prof1_{slug}",
+            )
+        with m2:
+            prof_2 = st.number_input(
+                "Proforma / Cotización 2 ($)",
+                min_value=0.0,
+                value=float(st.session_state.get("cp_prof_2", 0.0)),
+                step=1.0,
+                key=f"cp_prof2_{slug}",
+            )
+        with m3:
+            prof_3 = st.number_input(
+                "Proforma / Cotización 3 ($)",
+                min_value=0.0,
+                value=float(st.session_state.get("cp_prof_3", 0.0)),
+                step=1.0,
+                key=f"cp_prof3_{slug}",
+            )
+        with m4:
+            criterio_em = st.selectbox(
+                "Criterio de cálculo",
+                ["Promedio válidas", "Menor valor válida", "Mediana válidas"],
+                key=f"cp_criterio_em_{slug}",
+            )
+
+        validas = [v for v in (prof_1, prof_2, prof_3) if v > 0]
+        if not validas:
+            total_ref = 0.0
+        elif criterio_em == "Menor valor válida":
+            total_ref = min(validas)
+        elif criterio_em == "Mediana válidas":
+            orden = sorted(validas)
+            mid = len(orden) // 2
+            total_ref = orden[mid] if len(orden) % 2 else (orden[mid - 1] + orden[mid]) / 2
+        else:
+            total_ref = sum(validas) / len(validas)
+
+        origen = f"Estudio de Mercado ({criterio_em}, {len(validas)} proforma(s) válida(s))"
+        st.session_state["cp_prof_1"] = prof_1
+        st.session_state["cp_prof_2"] = prof_2
+        st.session_state["cp_prof_3"] = prof_3
+
+    col_r1, col_r2 = st.columns([2, 1])
+    with col_r1:
+        st.metric("Presupuesto Referencial calculado", f"${total_ref:,.2f}")
+    with col_r2:
+        if st.button("Fijar presupuesto referencial", key=f"cp_fijar_ref_{slug}"):
+            st.session_state["cp_presupuesto_referencial"] = total_ref
+            st.session_state["cp_origen_presupuesto"] = origen
+            st.success(f"Presupuesto referencial fijado: ${total_ref:,.2f}")
+
+    st.session_state.setdefault("cp_presupuesto_referencial", 0.0)
+    st.session_state.setdefault("cp_origen_presupuesto", "Pendiente de Estudio de Mercado / Simulación")
+    return total_ref, origen, ("Simulación Catálogo Electrónico" if es_catalogo else "Estudio de Mercado")
+
+
 st.markdown(ESTILOS_EPRO, unsafe_allow_html=True)
 
 st.session_state.setdefault("cp_entidad", "")
@@ -734,6 +841,8 @@ st.session_state.setdefault("cp_cpc_items", [])
 st.session_state.setdefault("cp_texto_doc_anterior", "")
 st.session_state.setdefault("cp_nombre_doc_anterior", "")
 st.session_state.setdefault("cp_cpc_last_error", "")
+st.session_state.setdefault("cp_presupuesto_referencial", 0.0)
+st.session_state.setdefault("cp_origen_presupuesto", "Pendiente de Estudio de Mercado / Simulación")
 
 logo_epro = encontrar_logo_epro()
 img_inst_activa = IMG_INSTITUCIONAL_PATH if IMG_INSTITUCIONAL_PATH.exists() else None
@@ -928,7 +1037,14 @@ elif vista == "1. Proyecto y Actores":
             key="cp_ambito",
         )
     with c3:
-        st.text_input("Presupuesto referencial / Partida", key="cp_cpc_monto")
+        st.text_input(
+            "Partida presupuestaria (ref. inicial)",
+            key="cp_cpc_monto",
+            placeholder="Ej. 530701 — Presupuesto referencial pendiente de estudio",
+        )
+    st.caption(
+        "El presupuesto referencial no se fija al inicio: se calcula en el Módulo 2 mediante Estudio de Mercado o Simulación de Catálogo Electrónico."
+    )
 
     render_selector_cpc_y_cantidades(tipo_compra, prefijo_key="ficha")
 
@@ -1018,7 +1134,9 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
 
     items_cpc, subtotal_cpc = render_selector_cpc_y_cantidades(tipo_proc, prefijo_key=f"proc_{slug}")
     if subtotal_cpc > 0:
-        st.info(f"Subtotal referencial calculado de CPC seleccionados: ${subtotal_cpc:,.2f}")
+        st.info(f"Estimación previa calculada de CPC seleccionados: ${subtotal_cpc:,.2f}")
+
+    presupuesto_ref, origen_ref, etapa_ref = render_presupuesto_por_etapa(proceso, slug, subtotal_cpc)
 
     ant_col1, ant_col2 = st.columns(2)
     with ant_col1:
@@ -1101,7 +1219,7 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
         )
         lineas_cpc = (
             "\n".join(
-                f"  - CPC {x['codigo']} | {x['descripcion']} | Cant: {x['cantidad']:g} | Subt: ${x['subtotal']:,.2f}"
+                f"  - CPC {x['codigo']} | {x['descripcion']} | Cant: {x['cantidad']:g} | Est. previa: ${x['subtotal']:,.2f}"
                 for x in items_cpc
             )
             if items_cpc
@@ -1114,6 +1232,9 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
             items_cpc=items_cpc,
             fecha_venc_prev=st.session_state.get("cp_venc_anterior", ""),
         )
+        ref_fijado = float(st.session_state.get("cp_presupuesto_referencial") or 0.0)
+        monto_doc = ref_fijado if ref_fijado > 0 else presupuesto_ref
+        origen_doc = st.session_state.get("cp_origen_presupuesto") if ref_fijado > 0 else origen_ref
 
         borrador = f"""MEMORANDO / DOCUMENTO: {sel_doc.upper()}
 ENTIDAD CONTRATANTE: {st.session_state.get("cp_entidad") or "[Entidad Contratante]"}
@@ -1130,10 +1251,12 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
 1. ANTECEDENTES Y JUSTIFICACIÓN COMPARATIVA
 {justificacion_comp}
 
-2. DETALLE CPC Y CANTIDADES REQUERIDAS
+2. DETALLE CPC, CANTIDADES Y PRESUPUESTO REFERENCIAL
 {lineas_cpc}
-- Subtotal referencial calculado: ${subtotal_cpc:,.2f}
-- Referencia CPC / Presupuesto: {st.session_state.get("cp_cpc_monto") or "Por registrar"}
+- Estimación previa CPC: ${subtotal_cpc:,.2f}
+- Partida presupuestaria / Ref. inicial: {st.session_state.get("cp_cpc_monto") or "Por registrar"}
+- Presupuesto Referencial ({etapa_ref}): ${monto_doc:,.2f}
+- Sustento del presupuesto: {origen_doc}
 - Análisis de valor por dinero: {criterio_final}.
 
 3. RESPONSABLES Y FIRMAS
