@@ -45,6 +45,8 @@ MODELOS_META_STORE = MODELOS_DOC_DIR / "modelos_meta.json"
 LOGO_EPRO_PATH = BRANDING_DIR / "epro_logo.png"
 IMG_INSTITUCIONAL_PATH = BRANDING_DIR / "imagen_institucional.png"
 
+TIPOS_CONTRATACION = ["Bien", "Servicio", "Obra", "Consultoría"]
+
 TIPOS_MODELO_DOCUMENTO = [
     "Informe de necesidad",
     "Términos de referencia / Especificaciones técnicas",
@@ -286,6 +288,10 @@ ESTILOS_EPRO = """
 """
 
 
+def _slug_tipo(tipo: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", (tipo or "bien").lower()).strip("_")
+
+
 def encontrar_logo_epro() -> Path | None:
     candidatos = [
         LOGO_EPRO_PATH,
@@ -361,13 +367,32 @@ def cargar_modelos_meta() -> dict:
         return {}
     try:
         data = json.loads(MODELOS_META_STORE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        # Migración limpia si existía estructura plana anterior
+        migrado = {}
+        for k, v in data.items():
+            if k in TIPOS_CONTRATACION and isinstance(v, dict):
+                migrado[k] = v
+            elif k in TIPOS_MODELO_DOCUMENTO and isinstance(v, dict):
+                for t in TIPOS_CONTRATACION:
+                    migrado.setdefault(t, {})[k] = v
+        if migrado:
+            return migrado
+        return data
     except Exception:
         return {}
 
 
 def guardar_modelos_meta(meta: dict) -> None:
     MODELOS_META_STORE.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def obtener_modelo_guardado(modelos_meta: dict, tipo_contratacion: str, tipo_documento: str) -> dict:
+    por_tipo = modelos_meta.get(tipo_contratacion, {})
+    if isinstance(por_tipo, dict) and tipo_documento in por_tipo:
+        return por_tipo[tipo_documento]
+    return {}
 
 
 def extraer_texto_archivo(uploaded_file) -> str:
@@ -471,6 +496,7 @@ def extraer_fundamento_normativo_relevante(tipo_modelo: str, max_lineas: int = 1
     for p in sorted(NORMATIVA_VIGENTE.glob("*")):
         if p.name == ".gitkeep":
             continue
+
         class FakeUpload:
             def __init__(self, path: Path):
                 self.name = path.name
@@ -547,6 +573,7 @@ def crear_nuevo_proyecto(nombre_proyecto: str) -> tuple[bool, str]:
         return False, "Escribe un nombre para el nuevo proyecto."
     entidad_actual = st.session_state.get("cp_entidad", "")
     ambito_actual = st.session_state.get("cp_ambito", "Planta Central")
+    modelos_por_tipo_actual = st.session_state.get("cp_modelos_por_tipo", {})
 
     for k in list(st.session_state.keys()):
         if str(k).startswith("cp_") and k not in ("cp_vista", "cp_cpc_last_error"):
@@ -558,6 +585,8 @@ def crear_nuevo_proyecto(nombre_proyecto: str) -> tuple[bool, str]:
     st.session_state["cp_tipo_compra"] = "Bien"
     st.session_state["cp_tipo_recursos"] = "Solo recursos presentes"
     st.session_state["cp_docs_generados"] = {}
+    st.session_state["cp_docs_por_tipo"] = {t: {} for t in TIPOS_CONTRATACION}
+    st.session_state["cp_modelos_por_tipo"] = modelos_por_tipo_actual
     st.session_state["cp_cpc_seleccion"] = []
     st.session_state["cp_cpc_cantidades"] = {}
     st.session_state["cp_cpc_precios"] = {}
@@ -565,7 +594,7 @@ def crear_nuevo_proyecto(nombre_proyecto: str) -> tuple[bool, str]:
     st.session_state["cp_presupuesto_referencial"] = 0.0
     st.session_state["cp_origen_presupuesto"] = "Pendiente de Estudio de Mercado / Simulación"
     guardar_proyecto_actual(limpio)
-    return True, f"Nuevo proyecto '{limpio}' creado."
+    return True, f"Nuevo proyecto '{limpio}' creado (conservando modelos por tipo de contratación)."
 
 
 def generar_excel_orden_compra_correspondencia(
@@ -813,7 +842,7 @@ def generar_docx_bytes(
 
 
 def construir_respaldo_zip() -> bytes:
-    """Empaqueta estado del proyecto, catálogo CPC, modelos, proyectos, borradores y branding en un ZIP."""
+    """Empaqueta estado del proyecto, catálogo CPC, modelos por tipo, proyectos, borradores y branding en un ZIP."""
     buf = io.BytesIO()
     estado_cp = {
         str(k): _sanear_para_json(v)
@@ -847,16 +876,21 @@ def construir_respaldo_zip() -> bytes:
             EXPEDIENTES_DIR,
             BRANDING_DIR,
         ):
-            for archivo in sorted(carpeta.glob("*")):
+            for archivo in sorted(carpeta.rglob("*")):
                 if archivo.is_file() and archivo.name != ".gitkeep":
                     rel = archivo.relative_to(BASE_DIR).as_posix()
                     zf.write(archivo, arcname=rel)
 
-        docs = st.session_state.get("cp_docs_generados", {})
-        if isinstance(docs, dict):
-            for idx, (clave, contenido) in enumerate(docs.items(), start=1):
-                nombre_seguro = re.sub(r"[^A-Za-z0-9_-]+", "_", str(clave))[:60]
-                zf.writestr(f"borradores/{idx:02d}_{nombre_seguro}.txt", str(contenido))
+        docs_por_tipo = st.session_state.get("cp_docs_por_tipo", {})
+        if isinstance(docs_por_tipo, dict):
+            for tipo_c, docs in docs_por_tipo.items():
+                if isinstance(docs, dict):
+                    for idx, (clave, contenido) in enumerate(docs.items(), start=1):
+                        nombre_seguro = re.sub(r"[^A-Za-z0-9_-]+", "_", str(clave))[:60]
+                        zf.writestr(
+                            f"borradores/{_slug_tipo(tipo_c)}/{idx:02d}_{nombre_seguro}.txt",
+                            str(contenido),
+                        )
 
     return buf.getvalue()
 
@@ -895,8 +929,8 @@ def restaurar_respaldo_zip(uploaded_zip) -> tuple[bool, str]:
 def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tuple[list[dict], float]:
     catalogo = cargar_catalogo_cpc()
     etiquetas = {f"{c['codigo']} — {c['descripcion']}": c for c in catalogo}
-    seleccion_key = f"{prefijo_key}_cpc_sel"
-    prev_sel = st.session_state.get("cp_cpc_seleccion", [])
+    seleccion_key = f"{prefijo_key}_{_slug_tipo(tipo_compra)}_cpc_sel"
+    prev_sel = st.session_state.get("cp_cpc_seleccion_por_tipo", {}).get(tipo_compra, [])
     valid_defaults = [k for k in prev_sel if k in etiquetas]
 
     seleccion = st.multiselect(
@@ -906,6 +940,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
         key=seleccion_key,
         placeholder="Escribe un código CPC o palabra clave...",
     )
+    st.session_state.setdefault("cp_cpc_seleccion_por_tipo", {})[tipo_compra] = seleccion
     st.session_state["cp_cpc_seleccion"] = seleccion
 
     if seleccion:
@@ -914,8 +949,8 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
                 info = etiquetas[etiqueta]
                 st.markdown(f"- **`{info['codigo']}`:** {info['descripcion']}")
 
-    cantidades_prev = st.session_state.get("cp_cpc_cantidades", {})
-    precios_prev = st.session_state.get("cp_cpc_precios", {})
+    cantidades_prev = st.session_state.get("cp_cpc_cantidades_por_tipo", {}).get(tipo_compra, {})
+    precios_prev = st.session_state.get("cp_cpc_precios_por_tipo", {}).get(tipo_compra, {})
     items_resultado: list[dict] = []
     subtotal_total = 0.0
 
@@ -936,7 +971,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
                     min_value=0.0,
                     value=float(cantidades_prev.get(cod, 1.0)),
                     step=1.0,
-                    key=f"{prefijo_key}_cant_{cod}_{idx}",
+                    key=f"{prefijo_key}_{_slug_tipo(tipo_compra)}_cant_{cod}_{idx}",
                 )
             with col_c:
                 p_unit = st.number_input(
@@ -944,7 +979,7 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
                     min_value=0.0,
                     value=float(precios_prev.get(cod, 0.0)),
                     step=0.01,
-                    key=f"{prefijo_key}_punit_{cod}_{idx}",
+                    key=f"{prefijo_key}_{_slug_tipo(tipo_compra)}_punit_{cod}_{idx}",
                 )
             with col_d:
                 sub = cant * p_unit
@@ -964,6 +999,8 @@ def render_selector_cpc_y_cantidades(tipo_compra: str, prefijo_key: str) -> tupl
                 }
             )
 
+        st.session_state.setdefault("cp_cpc_cantidades_por_tipo", {})[tipo_compra] = cantidades_prev
+        st.session_state.setdefault("cp_cpc_precios_por_tipo", {})[tipo_compra] = precios_prev
         st.session_state["cp_cpc_cantidades"] = cantidades_prev
         st.session_state["cp_cpc_precios"] = precios_prev
         st.session_state["cp_cpc_items"] = items_resultado
@@ -1085,13 +1122,18 @@ st.markdown(ESTILOS_EPRO, unsafe_allow_html=True)
 st.session_state.setdefault("cp_proyecto_actual", "Proyecto Principal")
 st.session_state.setdefault("cp_entidad", "")
 st.session_state.setdefault("cp_docs_generados", {})
+st.session_state.setdefault("cp_docs_por_tipo", {t: {} for t in TIPOS_CONTRATACION})
+st.session_state.setdefault("cp_modelos_por_tipo", {t: {} for t in TIPOS_CONTRATACION})
 st.session_state.setdefault("cp_tipo_compra", "Bien")
 st.session_state.setdefault("cp_ambito", "Planta Central")
 st.session_state.setdefault("cp_tipo_recursos", "Solo recursos presentes")
 st.session_state.setdefault("cp_detalle_plurianual", "")
 st.session_state.setdefault("cp_cpc_seleccion", [])
+st.session_state.setdefault("cp_cpc_seleccion_por_tipo", {t: [] for t in TIPOS_CONTRATACION})
 st.session_state.setdefault("cp_cpc_cantidades", {})
+st.session_state.setdefault("cp_cpc_cantidades_por_tipo", {t: {} for t in TIPOS_CONTRATACION})
 st.session_state.setdefault("cp_cpc_precios", {})
+st.session_state.setdefault("cp_cpc_precios_por_tipo", {t: {} for t in TIPOS_CONTRATACION})
 st.session_state.setdefault("cp_cpc_items", [])
 st.session_state.setdefault("cp_texto_doc_anterior", "")
 st.session_state.setdefault("cp_nombre_doc_anterior", "")
@@ -1324,8 +1366,8 @@ elif vista == "1. Proyecto y Actores":
     with c1:
         tipo_compra = st.selectbox(
             "Tipo de compra",
-            ["Bien", "Servicio", "Obra", "Consultoría"],
-            index=["Bien", "Servicio", "Obra", "Consultoría"].index(st.session_state.get("cp_tipo_compra", "Bien")),
+            TIPOS_CONTRATACION,
+            index=TIPOS_CONTRATACION.index(st.session_state.get("cp_tipo_compra", "Bien")),
             key="cp_tipo_compra",
         )
     with c2:
@@ -1384,9 +1426,9 @@ elif vista == "1. Proyecto y Actores":
     ant1, ant2 = st.columns(2)
     with ant1:
         doc_anterior = st.file_uploader(
-            "Cargar última orden de compra y/o contrato (PDF, DOCX, TXT, MD)",
+            f"Cargar última orden de compra y/o contrato ({tipo_compra})",
             type=["pdf", "docx", "txt", "md"],
-            key="cp_doc_anterior_upload",
+            key=f"cp_doc_anterior_upload_{_slug_tipo(tipo_compra)}",
         )
         if doc_anterior is not None:
             txt_ant = extraer_texto_archivo(doc_anterior)
@@ -1424,58 +1466,76 @@ elif vista == "1. Proyecto y Actores":
 
 elif vista == "1.5 Modelos de Documentos":
     st.markdown('<div class="epro-card">', unsafe_allow_html=True)
-    st.subheader("Modelos de Documentos Institucionales")
+    st.subheader("Modelos de Documentos Institucionales (por Tipo de Contratación)")
     st.caption(
-        "Carga la estructura/plantilla de cada documento obligatorio. Al redactar en el Módulo 2, el sistema integrará "
-        "esta estructura junto con la normativa legal vigente cargada en el Repositorio."
+        "Carga cada modelo una sola vez por tipo de contratación (Bien, Servicio, Obra o Consultoría). "
+        "Cambiar el filtro de tipo o documento no mezcla ni sobrescribe archivos anteriores."
     )
 
-    m_col1, m_col2 = st.columns([1.4, 2.0])
+    m_col1, m_col2 = st.columns([1.45, 2.0])
     with m_col1:
-        tipo_mod = st.selectbox("Tipo de documento", TIPOS_MODELO_DOCUMENTO, key="cp_tipo_modelo_sel")
+        tipo_contr_mod = st.selectbox(
+            "Tipo de contratación",
+            TIPOS_CONTRATACION,
+            index=TIPOS_CONTRATACION.index(st.session_state.get("cp_tipo_compra", "Bien")),
+            key="cp_tipo_modelo_contratacion",
+        )
+        tipo_mod = st.selectbox(
+            "Tipo de documento",
+            TIPOS_MODELO_DOCUMENTO,
+            key=f"cp_tipo_modelo_sel_{_slug_tipo(tipo_contr_mod)}",
+        )
+        modelo_actual = obtener_modelo_guardado(modelos_meta, tipo_contr_mod, tipo_mod)
+        combo_slug = f"{_slug_tipo(tipo_contr_mod)}_{hashlib.md5(tipo_mod.encode('utf-8')).hexdigest()[:8]}"
+
+        if modelo_actual.get("archivo"):
+            st.info(f"Modelo guardado para **{tipo_contr_mod}**: `{modelo_actual['archivo']}`")
+
         archivo_mod = st.file_uploader(
-            "Subir modelo (DOCX, PDF, XLSX, CSV, TXT, MD)",
+            f"Subir modelo para {tipo_contr_mod} (DOCX, PDF, XLSX, CSV, TXT, MD)",
             type=["docx", "pdf", "xlsx", "csv", "txt", "md"],
-            key="cp_upload_modelo_doc",
+            key=f"cp_upload_modelo_doc_{combo_slug}",
         )
         notas_mod = st.text_area(
             "Estructura / secciones obligatorias o instrucciones adicionales",
-            value=modelos_meta.get(tipo_mod, {}).get("estructura_texto", ""),
+            value=modelo_actual.get("estructura_texto", ""),
             height=150,
-            key="cp_notas_modelo_doc",
+            key=f"cp_notas_modelo_doc_{combo_slug}",
         )
-        if st.button("Guardar modelo de documento", type="primary", key="cp_btn_guardar_modelo"):
-            slug_m = hashlib.md5(tipo_mod.encode("utf-8")).hexdigest()[:10]
-            nombre_archivo = ""
-            if archivo_mod is not None:
-                nombre_archivo = f"{slug_m}_{archivo_mod.name}"
-                (MODELOS_DOC_DIR / nombre_archivo).write_bytes(bytes(archivo_mod.getbuffer()))
-                texto_extraido = extraer_texto_archivo(archivo_mod)
-            else:
-                prev_entry = modelos_meta.get(tipo_mod, {})
-                nombre_archivo = prev_entry.get("archivo", "")
-                texto_extraido = prev_entry.get("texto_extraido", "")
+        if st.button("Guardar modelo de documento", type="primary", key=f"cp_btn_guardar_modelo_{combo_slug}"):
+            carpeta_tipo = MODELOS_DOC_DIR / _slug_tipo(tipo_contr_mod)
+            carpeta_tipo.mkdir(parents=True, exist_ok=True)
+            nombre_archivo = modelo_actual.get("archivo", "")
+            texto_extraido = modelo_actual.get("texto_extraido", "")
 
-            modelos_meta[tipo_mod] = {
+            if archivo_mod is not None:
+                nombre_archivo = f"{combo_slug}_{archivo_mod.name}"
+                (carpeta_tipo / nombre_archivo).write_bytes(bytes(archivo_mod.getbuffer()))
+                texto_extraido = extraer_texto_archivo(archivo_mod)
+
+            modelos_meta.setdefault(tipo_contr_mod, {})[tipo_mod] = {
+                "tipo_contratacion": tipo_contr_mod,
                 "archivo": nombre_archivo,
                 "estructura_texto": notas_mod,
                 "texto_extraido": texto_extraido,
                 "actualizado_en": datetime.now().isoformat(timespec="seconds"),
             }
             guardar_modelos_meta(modelos_meta)
-            st.success(f"Modelo guardado para: {tipo_mod}")
+            st.session_state["cp_modelos_por_tipo"] = modelos_meta
+            st.success(f"Modelo guardado para {tipo_contr_mod} — {tipo_mod}")
             st.rerun()
 
     with m_col2:
-        st.markdown("**Estado de modelos configurados**")
+        st.markdown(f"**Estado de modelos configurados ({tipo_contr_mod})**")
         resumen = []
         for t in TIPOS_MODELO_DOCUMENTO:
-            info = modelos_meta.get(t, {})
+            info = obtener_modelo_guardado(modelos_meta, tipo_contr_mod, t)
             resumen.append(
                 {
+                    "Tipo": tipo_contr_mod,
                     "Documento": t,
                     "Archivo": info.get("archivo") or "—",
-                    "Estructura/Notas": "Configurada" if (info.get("estructura_texto") or info.get("texto_extraido")) else "Pendiente",
+                    "Estado": "Configurada" if (info.get("estructura_texto") or info.get("texto_extraido")) else "Pendiente",
                 }
             )
         st.dataframe(resumen, use_container_width=True, hide_index=True)
@@ -1496,8 +1556,8 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
     with p1:
         tipo_proc = st.selectbox(
             "Tipo de compra del proceso",
-            ["Bien", "Servicio", "Obra", "Consultoría"],
-            index=["Bien", "Servicio", "Obra", "Consultoría"].index(st.session_state.get("cp_tipo_compra", "Bien")),
+            TIPOS_CONTRATACION,
+            index=TIPOS_CONTRATACION.index(st.session_state.get("cp_tipo_compra", "Bien")),
             key=f"cp_tipo_proc_{slug}",
         )
         st.session_state["cp_tipo_compra"] = tipo_proc
@@ -1536,60 +1596,71 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
         st.session_state["cp_antecedente_corto"] = antecedente_proc
     with ant_col2:
         doc_ant_proc = st.file_uploader(
-            "Última orden de compra / contrato (opcional)",
+            f"Última orden de compra / contrato ({tipo_proc}, opcional)",
             type=["pdf", "docx", "txt", "md"],
-            key=f"cp_doc_ant_proc_{slug}",
+            key=f"cp_doc_ant_proc_{slug}_{_slug_tipo(tipo_proc)}",
         )
         if doc_ant_proc is not None:
+            carpeta_exp = EXPEDIENTES_DIR / _slug_tipo(tipo_proc)
+            carpeta_exp.mkdir(parents=True, exist_ok=True)
+            (carpeta_exp / f"{slug}_{doc_ant_proc.name}").write_bytes(bytes(doc_ant_proc.getbuffer()))
             st.session_state["cp_texto_doc_anterior"] = extraer_texto_archivo(doc_ant_proc)
             st.session_state["cp_nombre_doc_anterior"] = doc_ant_proc.name
-            st.success(f"Cargado: {doc_ant_proc.name}")
-
-    col_m1, col_m2 = st.columns(2)
-    with col_m1:
-        modelo_inst = st.file_uploader(
-            "Cargar/arrastrar modelo institucional para este módulo",
-            type=["docx", "pdf", "txt", "md"],
-            key=f"cp_modelo_{slug}",
-        )
-        if modelo_inst:
-            (PLANTILLAS_DIR / f"{slug}_{modelo_inst.name}").write_bytes(modelo_inst.getbuffer())
-            st.success(f"Modelo guardado: {modelo_inst.name}")
-    with col_m2:
-        guia_previa = st.file_uploader(
-            "Opcional: cargar documento anterior como guía",
-            type=["docx", "pdf", "txt", "md"],
-            key=f"cp_guia_{slug}",
-        )
-
-    objeto_doc = st.text_input(
-        "Objeto de contratación para este documento",
-        value=st.session_state.get("cp_objeto", ""),
-        key=f"cp_obj_doc_{slug}",
-    )
+            st.success(f"Cargado para {tipo_proc}: {doc_ant_proc.name}")
 
     st.markdown("**Botonera ordenada de documentos**")
     botones = PROCESOS_RGLOSNCP[proceso]
     cols = st.columns(2)
     doc_activo_key = f"{proceso}::{botones[0]}"
-    st.session_state.setdefault("cp_doc_sel", doc_activo_key)
+    st.session_state.setdefault("cp_doc_sel_por_tipo", {t: f"{proceso}::{botones[0]}" for t in TIPOS_CONTRATACION})
+    doc_activo_key = st.session_state["cp_doc_sel_por_tipo"].get(tipo_proc, doc_activo_key)
 
     for idx, doc_nombre in enumerate(botones):
         with cols[idx % 2]:
-            if st.button(doc_nombre, key=f"btn_{slug}_{idx}", use_container_width=True):
-                st.session_state["cp_doc_sel"] = f"{proceso}::{doc_nombre}"
+            if st.button(doc_nombre, key=f"btn_{slug}_{_slug_tipo(tipo_proc)}_{idx}", use_container_width=True):
+                st.session_state["cp_doc_sel_por_tipo"][tipo_proc] = f"{proceso}::{doc_nombre}"
+                doc_activo_key = f"{proceso}::{doc_nombre}"
 
     sel_proceso, sel_doc = (
-        st.session_state["cp_doc_sel"].split("::", 1)
-        if "::" in st.session_state["cp_doc_sel"]
+        doc_activo_key.split("::", 1)
+        if "::" in doc_activo_key
         else (proceso, botones[0])
     )
+    doc_slug = hashlib.md5(f"{tipo_proc}::{doc_activo_key}".encode("utf-8")).hexdigest()[:10]
     st.divider()
-    st.subheader(f"Generador: {sel_doc}")
+    st.subheader(f"Generador ({tipo_proc}): {sel_doc}")
 
-    tipo_mod_asociado = mapear_tipo_documento_a_modelo(sel_doc, st.session_state.get("cp_tipo_compra", "Bien"))
-    modelo_guardado = modelos_meta.get(tipo_mod_asociado, {})
-    st.caption(f"Modelo institucional asociado: **{tipo_mod_asociado}** ({modelo_guardado.get('archivo') or 'estructura base'})")
+    col_m1, col_m2 = st.columns(2)
+    with col_m1:
+        modelo_inst = st.file_uploader(
+            f"Opcional: sobrescribir modelo solo para este documento ({tipo_proc})",
+            type=["docx", "pdf", "txt", "md"],
+            key=f"cp_modelo_{doc_slug}",
+        )
+        if modelo_inst:
+            carpeta_plant = PLANTILLAS_DIR / _slug_tipo(tipo_proc)
+            carpeta_plant.mkdir(parents=True, exist_ok=True)
+            (carpeta_plant / f"{doc_slug}_{modelo_inst.name}").write_bytes(bytes(modelo_inst.getbuffer()))
+            st.success(f"Modelo guardado para {tipo_proc}: {modelo_inst.name}")
+    with col_m2:
+        guia_previa = st.file_uploader(
+            f"Opcional: cargar documento anterior como guía ({tipo_proc})",
+            type=["docx", "pdf", "txt", "md"],
+            key=f"cp_guia_{doc_slug}",
+        )
+
+    objeto_doc = st.text_input(
+        "Objeto de contratación para este documento",
+        value=st.session_state.get("cp_objeto", ""),
+        key=f"cp_obj_doc_{doc_slug}",
+    )
+
+    tipo_mod_asociado = mapear_tipo_documento_a_modelo(sel_doc, tipo_proc)
+    modelo_guardado = obtener_modelo_guardado(modelos_meta, tipo_proc, tipo_mod_asociado)
+    st.caption(
+        f"Modelo institucional asociado (**{tipo_proc}**): **{tipo_mod_asociado}** "
+        f"({modelo_guardado.get('archivo') or 'estructura base'})"
+    )
 
     criterio_txt = []
     if st.session_state.get("cp_valor_precio"):
@@ -1599,10 +1670,12 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
     criterio_final = " y ".join(criterio_txt) if criterio_txt else "por definir según normativa aplicable"
 
     vig_txt = "No aplica"
-    if st.session_state.get("cp_tipo_compra") == "Bien":
+    if tipo_proc == "Bien":
         vig_txt = "Sí" if st.session_state.get("cp_vigencia_tec") else "No"
 
-    if st.button("Redactar documento justificado", type="primary", key=f"gen_{slug}"):
+    docs_tipo = st.session_state.setdefault("cp_docs_por_tipo", {t: {} for t in TIPOS_CONTRATACION}).setdefault(tipo_proc, {})
+
+    if st.button("Redactar documento justificado", type="primary", key=f"gen_{doc_slug}"):
         normas_ref = (
             ", ".join(p.name for p in normas_activas)
             if normas_activas
@@ -1636,11 +1709,11 @@ elif vista == "2. Módulos Art. 17 RGLOSNCP":
         detalle_pluri = st.session_state.get("cp_detalle_plurianual", "").strip()
 
         borrador = f"""MEMORANDO / DOCUMENTO: {sel_doc.upper()}
-MODELO APLICADO: {tipo_mod_asociado}
+MODELO APLICADO: {tipo_mod_asociado} ({tipo_proc})
 ENTIDAD CONTRATANTE: {st.session_state.get("cp_entidad") or "[Entidad Contratante]"}
 ÁMBITO: {st.session_state.get("cp_ambito") or "Planta Central"}
 PROCESO (ART. 17 RGLOSNCP): {proceso}
-TIPO DE COMPRA: {st.session_state.get("cp_tipo_compra", "Bien")} | VIGENCIA TECNOLÓGICA: {vig_txt}
+TIPO DE COMPRA: {tipo_proc} | VIGENCIA TECNOLÓGICA: {vig_txt}
 RECURSOS: {recursos_txt}{f" ({detalle_pluri})" if detalle_pluri else ""}
 OBJETO DE CONTRATACIÓN: {objeto_doc or "[Ingresar objeto de contratación]"}
 CRITERIO MEJOR VALOR POR DINERO: {criterio_final}
@@ -1673,11 +1746,13 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
 - Administrador de Contrato / Orden sugerido: {st.session_state.get("cp_admin_contrato") or "Por asignar"}
 - Máxima Autoridad / Delegado: {st.session_state.get("cp_max_aut") or "Por asignar"}
 """
-        st.session_state["cp_docs_generados"][st.session_state["cp_doc_sel"]] = borrador
+        docs_tipo[doc_activo_key] = borrador
+        st.session_state["cp_docs_generados"] = docs_tipo
 
-    texto_doc = st.session_state["cp_docs_generados"].get(st.session_state["cp_doc_sel"], "")
+    texto_doc = docs_tipo.get(doc_activo_key, "")
     if texto_doc:
-        editado = st.text_area("Borrador editable", value=texto_doc, height=340, key=f"area_{slug}")
+        editado = st.text_area("Borrador editable", value=texto_doc, height=340, key=f"area_{doc_slug}")
+        docs_tipo[doc_activo_key] = editado
 
         cuerpo_html = "<br>".join(
             re.sub(r"&", "&amp;", ln).replace("<", "&lt;").replace(">", "&gt;")
@@ -1695,7 +1770,7 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
                     <div>{membrete_html}</div>
                     <div style="text-align:right;font-size:0.84rem;color:#5C626E;">
                         <strong>{st.session_state.get("cp_entidad") or "Entidad Contratante"}</strong><br>
-                        <span>{sel_doc}</span>
+                        <span>{sel_doc} ({tipo_proc})</span>
                     </div>
                 </div>
                 <div style="font-size:0.94rem;line-height:1.55;">{cuerpo_html}</div>
@@ -1709,7 +1784,7 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
             st.download_button(
                 "Descargar documento (.txt)",
                 data=editado.encode("utf-8"),
-                file_name=f"{sel_doc[:40].replace(' ', '_')}.txt",
+                file_name=f"{sel_doc[:40].replace(' ', '_')}_{_slug_tipo(tipo_proc)}.txt",
                 mime="text/plain",
                 use_container_width=True,
             )
@@ -1725,7 +1800,7 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
                 st.download_button(
                     "Descargar con imagen acoplada (.docx)",
                     data=docx_bytes,
-                    file_name=f"{sel_doc[:40].replace(' ', '_')}.docx",
+                    file_name=f"{sel_doc[:40].replace(' ', '_')}_{_slug_tipo(tipo_proc)}.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     use_container_width=True,
                 )
@@ -1744,7 +1819,7 @@ DOCUMENTO GUÍA PREVIO: {guia_previa.name if guia_previa else "No adjunto"}
             st.download_button(
                 f"Orden compra corr. (.{ext_excel})",
                 data=excel_bytes,
-                file_name=f"orden_compra_correspondencia.{ext_excel}",
+                file_name=f"orden_compra_correspondencia_{_slug_tipo(tipo_proc)}.{ext_excel}",
                 mime=excel_mime,
                 use_container_width=True,
             )
@@ -1754,7 +1829,7 @@ else:
     st.markdown('<div class="epro-card">', unsafe_allow_html=True)
     st.subheader("Respaldo y Restauración del Sistema")
     st.caption(
-        "Descarga un ZIP con tu estado, catálogo CPC, modelos institucionales, proyectos guardados, expedientes y branding. "
+        "Descarga un ZIP con tu estado, catálogo CPC, modelos institucionales por tipo, proyectos guardados, expedientes y branding. "
         "Ideal para cerrar sesión en Streamlit Cloud o migrar entre clientes."
     )
 
